@@ -1320,6 +1320,99 @@ fn git_changes_treat_new_files_as_added_and_ignore_parent_repositories() {
 }
 
 #[test]
+fn pull_times_out_stops_the_remote_transport_and_allows_retrying() {
+    use std::{
+        io::Read,
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let (dir, remote) = git_fixture();
+    let root = dir.path().canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("http://{address}/repo.git"),
+        ],
+    );
+    git(&root, &["config", "http.proxy", ""]);
+    let server = thread::spawn(move || {
+        let start = Instant::now();
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buffer = [0; 4096];
+        loop {
+            match socket.read(&mut buffer) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    });
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let start = Instant::now();
+    let error = runtime::pull_with_timeout(&root, Duration::from_secs(1)).unwrap_err();
+    let elapsed = start.elapsed();
+    let disconnected = server.join().unwrap();
+    assert!(error.to_string().contains("拉取更新超时"), "{error:#}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(disconnected, "Git transport was left running");
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            remote.path().to_str().unwrap(),
+        ],
+    );
+    runtime::pull(&root).unwrap();
+}
+
+#[test]
+fn pull_preserves_git_errors_and_local_changes() {
+    let (dir, _remote) = git_fixture();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("content/_posts/one.md");
+    fs::write(&path, "本地未提交的内容").unwrap();
+    let missing = root.join("missing-remote.git");
+    git(
+        &root,
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let status = git(&root, &["status", "--porcelain"]);
+    let error = runtime::pull(&root).unwrap_err();
+    assert!(
+        error.to_string().contains("missing-remote.git"),
+        "{error:#}"
+    );
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&root, &["status", "--porcelain"]), status);
+    assert_eq!(fs::read_to_string(path).unwrap(), "本地未提交的内容");
+}
+
+#[test]
 fn publishes_only_current_file_and_fast_forwards_a_second_checkout() {
     let (dir, remote) = git_fixture();
     let root = dir.path().canonicalize().unwrap();

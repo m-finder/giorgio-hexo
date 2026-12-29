@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -123,12 +124,65 @@ pub fn head_content(root: &Path, path: &Path) -> Option<String> {
 }
 
 pub fn pull(root: &Path) -> Result<()> {
+    pull_with_timeout(root, Duration::from_secs(30))
+}
+
+pub(crate) fn pull_with_timeout(root: &Path, timeout: Duration) -> Result<()> {
     branch(root)?;
-    git(
-        root,
-        &["pull", "--ff-only", "--no-rebase", "--no-autostash"],
-    )?;
+    let mut log = tempfile::tempfile()?;
+    let mut cmd = command(root, "git");
+    cmd.args([
+        "--literal-pathspecs",
+        "pull",
+        "--ff-only",
+        "--no-rebase",
+        "--no-autostash",
+    ])
+    .stdout(log.try_clone()?)
+    .stderr(log.try_clone()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().context("无法执行 Git 拉取")?;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            result => {
+                stop_pull(&mut child);
+                result.context("无法读取 Git 拉取状态")?;
+                bail!("拉取更新超时，请检查网络或 Git 认证后重试");
+            }
+        }
+    };
+    if !status.success() {
+        log.rewind()?;
+        let mut output = Vec::new();
+        log.read_to_end(&mut output)?;
+        bail!("{}", message(&String::from_utf8_lossy(&output)));
+    }
     Ok(())
+}
+
+fn stop_pull(child: &mut Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn upstream(root: &Path) -> Result<(String, String)> {

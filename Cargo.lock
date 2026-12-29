@@ -2455,6 +2455,7 @@ dependencies = [
  "gpui_platform",
  "iana-time-zone",
  "image",
+ "libc",
  "markdown",
  "mime_guess",
  "objc2-app-kit 0.3.2",

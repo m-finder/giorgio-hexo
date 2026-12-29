@@ -715,7 +715,7 @@ impl Workspace {
     }
 
     fn act(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() && !matches!(op, Op::About | Op::Settings) {
+        if self.busy.is_some() && !matches!(op, Op::Mode | Op::About | Op::Settings) {
             return;
         }
         if self.push_plan.is_some()
@@ -1077,6 +1077,7 @@ fn main() {
                     appears_transparent: cfg!(target_os = "macos"),
                     traffic_light_position: Some(point(px(17.), px(20.))),
                 }),
+                app_owns_titlebar_drag: true,
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

@@ -1079,7 +1079,14 @@ impl Workspace {
                             .text_size(px(13.)),
                     ),
             )
-            .child(list.vertical_scrollbar(&self.scroll))
+            .child(
+                col()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .vertical_scrollbar(&self.scroll),
+            )
     }
 
     fn header(&self, window: &Window, width: f32, p: Colors, cx: &Context<Self>) -> Div {
