@@ -1,0 +1,1088 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod blog;
+mod changes;
+mod preview;
+mod runtime;
+#[cfg(test)]
+mod tests;
+mod ui;
+
+use anyhow::{Context as _, Result, ensure};
+use blog::{Blog, Document, Entry, PostCategory, Section};
+use changes::Changes;
+use gpui::{actions, prelude::*, *};
+use gpui_kit::component::{
+    ActiveTheme, Theme, ThemeMode,
+    highlighter::{Diagnostic, DiagnosticSeverity},
+    input::{CopyLineDown, EditorState, InputEvent, InputState, Position, Rope, RopeExt},
+};
+use runtime::{Preview, Publish, PushPlan};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+actions!(
+    workbench,
+    [
+        OpenFolder,
+        NewArticle,
+        Save,
+        TogglePreview,
+        Close,
+        Quit,
+        Escape,
+        ToggleSidebar,
+        ShowSettings,
+        ShowAbout
+    ]
+);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AppIcon {
+    Peach,
+    Midnight,
+    Classic,
+    #[default]
+    #[serde(other)]
+    Mint,
+}
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+struct Preferences {
+    dark: Option<bool>,
+    app_icon: AppIcon,
+    recent: Vec<PathBuf>,
+    publication: BTreeMap<PathBuf, Publish>,
+    categories: BTreeMap<PathBuf, Section>,
+}
+
+impl Preferences {
+    fn apply_categories(&self, blog: &mut Blog) {
+        for file in &mut blog.files {
+            file.classify(self.categories.get(&file.path).copied());
+        }
+    }
+
+    fn file() -> Option<PathBuf> {
+        let home = PathBuf::from(env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?);
+        let base = if cfg!(target_os = "macos") {
+            "Library/Application Support/Giorgio Hexo"
+        } else {
+            ".config/giorgio-hexo"
+        };
+        Some(home.join(base).join("settings.json"))
+    }
+    fn load() -> Self {
+        Self::file()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default()
+    }
+    fn store(&self) {
+        if let Some(path) = Self::file()
+            && let Ok(data) = serde_json::to_vec(self)
+        {
+            let _ = fs::create_dir_all(path.parent().unwrap());
+            let _ = fs::write(path, data);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Popup {
+    Publish,
+    Category,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Op {
+    Open,
+    Recent(usize),
+    Home,
+    Mode,
+    Sidebar,
+    Section(Section),
+    PostCategory(PostCategory),
+    File(usize),
+    Refresh,
+    New,
+    Draft(bool),
+    Template(usize),
+    Create,
+    Cancel,
+    Save,
+    Preview,
+    External,
+    Back,
+    Install,
+    Pull,
+    Publish,
+    CheckFile(Option<usize>, bool),
+    Push,
+    Menu(Popup),
+    Method(Publish),
+    Classify(Option<Section>),
+    Format(&'static str, &'static str),
+    Undo,
+    Redo,
+    Find,
+    Numbers,
+    Settings,
+    About,
+    Quit,
+}
+
+struct Composer {
+    title: Entity<InputState>,
+    slug: Entity<InputState>,
+    draft: bool,
+    template: Option<usize>,
+}
+
+struct Workspace {
+    prefs: Preferences,
+    focus: FocusHandle,
+    blog: Option<Blog>,
+    switching_blog: bool,
+    branch: Option<String>,
+    install_required: bool,
+    doc: Option<Document>,
+    changes: Changes,
+    editor: Entity<EditorState>,
+    search: Entity<InputState>,
+    composer: Option<Composer>,
+    section: Section,
+    post_category: Option<PostCategory>,
+    sidebar: bool,
+    numbers: bool,
+    menu: Option<Popup>,
+    publish: Publish,
+    push_plan: Option<PushPlan>,
+    push_scroll: UniformListScrollHandle,
+    busy: Option<&'static str>,
+    notice: Option<String>,
+    autosave: Option<Task<()>>,
+    fade: Option<Task<()>>,
+    theme_transition: Option<ui::ThemeTransition>,
+    preview: Option<Preview>,
+    #[cfg(target_os = "macos")]
+    browser: Option<wry::WebView>,
+    words: usize,
+    nav_scroll: ScrollHandle,
+    scroll: ScrollHandle,
+}
+
+impl Workspace {
+    fn new(prefs: Preferences, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let main_id = window.window_handle().window_id();
+        cx.on_window_closed(move |cx, id| {
+            if id == main_id {
+                cx.quit();
+            }
+        })
+        .detach();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索标题或文件名"));
+        cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+        })
+        .detach();
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.can_close(window, cx))
+                .unwrap_or(true)
+        });
+        let mut this = Self {
+            prefs,
+            focus,
+            blog: None,
+            switching_blog: false,
+            branch: None,
+            install_required: false,
+            doc: None,
+            changes: Changes::default(),
+            editor: cx.new(|cx| EditorState::new(window, cx)),
+            search,
+            composer: None,
+            section: Section::Posts,
+            post_category: None,
+            sidebar: true,
+            numbers: true,
+            menu: None,
+            publish: Publish::Hexo,
+            push_plan: None,
+            push_scroll: UniformListScrollHandle::new(),
+            busy: None,
+            notice: None,
+            autosave: None,
+            fade: None,
+            theme_transition: None,
+            preview: None,
+            #[cfg(target_os = "macos")]
+            browser: None,
+            words: 0,
+            nav_scroll: ScrollHandle::new(),
+            scroll: ScrollHandle::new(),
+        };
+        if let Some(path) = env::args_os()
+            .nth(1)
+            .map(PathBuf::from)
+            .or_else(|| this.prefs.recent.first().cloned())
+            .filter(|p| p.is_dir())
+        {
+            this.open(path, window, cx);
+        }
+        this
+    }
+
+    fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.busy.is_some() {
+            return false;
+        }
+        if let Err(err) = self.save(cx) {
+            self.error(err, window, cx);
+            return false;
+        }
+        self.close_preview();
+        true
+    }
+
+    fn error(&self, err: anyhow::Error, window: &mut Window, cx: &mut Context<Self>) {
+        let detail = format!("{err:#}");
+        drop(window.prompt(
+            PromptLevel::Warning,
+            "操作未完成",
+            Some(&detail),
+            &["好"],
+            cx,
+        ));
+    }
+
+    fn notify(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.notice = Some(text.into());
+        self.fade = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn background<T: Send + 'static>(
+        &mut self,
+        label: &'static str,
+        window: &Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) -> Result<()> + 'static,
+    ) {
+        self.busy = Some(label);
+        self.notice = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { work() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                if let Err(error) = result.and_then(|value| done(this, value, window, cx)) {
+                    this.error(error, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("打开博客".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| this.open(path, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.push_plan.is_some() {
+            return;
+        }
+        if let Err(err) = self.save(cx) {
+            self.error(err, window, cx);
+            return;
+        }
+        self.background(
+            "正在读取博客",
+            window,
+            cx,
+            move || Blog::open(&path),
+            |this, blog, window, cx| {
+                this.prefs.recent.retain(|p| p != &blog.root);
+                this.prefs.recent.insert(0, blog.root.clone());
+                this.prefs.recent.truncate(4);
+                this.prefs.store();
+                this.sidebar = !ui::sidebar_overlay(window);
+                this.section = Section::Posts;
+                this.post_category = None;
+                this.nav_scroll.set_offset(point(px(0.), px(0.)));
+                this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                this.apply_blog(blog, None, window, cx)
+            },
+        );
+    }
+
+    fn apply_blog(
+        &mut self,
+        mut blog: Blog,
+        selected: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.close_preview();
+        self.composer = None;
+        self.menu = None;
+        self.prefs.apply_categories(&mut blog);
+        self.branch = runtime::branch(&blog.root).ok();
+        self.install_required = runtime::needs_install(&blog);
+        self.publish = self.prefs.publication.get(&blog.root).copied().unwrap_or(
+            if blog.use_actions && self.branch.is_some() {
+                Publish::Git
+            } else {
+                Publish::Hexo
+            },
+        );
+        let entry = blog
+            .files
+            .iter()
+            .find(|f| Some(f.path.as_path()) == selected)
+            .or_else(|| {
+                blog.files
+                    .iter()
+                    .find(|f| f.path == blog.config && blog.config_error.is_some())
+            })
+            .or_else(|| {
+                blog.files
+                    .iter()
+                    .find(|f| f.matches(self.section, self.post_category.as_ref(), ""))
+            })
+            .or_else(|| blog.files.iter().find(|f| f.section == Section::Posts))
+            .cloned();
+        self.blog = Some(blog);
+        self.show_blog(window);
+        self.doc = None;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        if let Some(entry) = entry {
+            self.select(entry, window, cx)?;
+        } else {
+            self.post_category = None;
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    fn show_blog(&mut self, window: &mut Window) {
+        self.switching_blog = false;
+        if let Some(blog) = &self.blog {
+            window.set_window_title(&format!("{} · Giorgio Hexo", blog.title));
+        }
+    }
+
+    fn browse(
+        &mut self,
+        section: Section,
+        mut category: Option<PostCategory>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.save(cx)?;
+        if let Some(blog) = &self.blog {
+            let mut files = blog
+                .files
+                .iter()
+                .filter(|f| f.matches(section, category.as_ref(), ""));
+            if let Some(file) = files.next() {
+                let single_data = section != Section::Config
+                    && Section::DATA.contains(&section)
+                    && files.next().is_none();
+                if (matches!(section, Section::Posts | Section::Pages) || single_data)
+                    && self
+                        .doc
+                        .as_ref()
+                        .is_none_or(|doc| !doc.entry.matches(section, category.as_ref(), ""))
+                {
+                    self.select(file.clone(), window, cx)?;
+                }
+            } else {
+                self.doc = None;
+                self.focus_editor(window, cx);
+                category = None;
+            }
+        }
+        self.section = section;
+        self.post_category = category;
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        Ok(())
+    }
+
+    fn select(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        self.save(cx)?;
+        let doc = Document::load(entry)?;
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(doc.entry.language())
+                .line_number(self.numbers)
+                .soft_wrap(true)
+                .default_value(doc.saved.clone())
+        });
+        check_json(&editor, &doc.saved, cx);
+        let baseline = self
+            .blog
+            .as_ref()
+            .and_then(|blog| runtime::head_content(&blog.root, &doc.entry.path));
+        self.changes = Changes::new(baseline, &editor, cx);
+        cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(doc) = &mut this.doc
+                {
+                    let value = editor.read(cx).value();
+                    check_json(editor, &value, cx);
+                    this.words = word_count(&value);
+                    doc.dirty = doc.saved != value.as_str();
+                    this.changes.update(&value, cx);
+                    this.autosave = Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(850))
+                            .await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if let Err(error) = this.save(cx) {
+                                this.error(error, window, cx);
+                            }
+                            cx.notify();
+                        });
+                    }));
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        self.section = doc.entry.section;
+        self.post_category
+            .take_if(|c| !doc.entry.post_categories.contains(c));
+        self.words = word_count(&doc.saved);
+        self.editor = editor;
+        self.doc = Some(doc);
+        self.focus_editor(window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc.is_some() {
+            self.editor.update(cx, |e, cx| e.focus(window, cx));
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let (Some(doc), Some(blog)) = (&mut self.doc, &mut self.blog) else {
+            return Ok(());
+        };
+        if !doc.dirty {
+            return Ok(());
+        }
+        doc.save(blog, self.editor.read(cx).value().to_string())?;
+        if doc.entry.path == blog.config {
+            *blog = Blog::open(&blog.root)?;
+            self.prefs.apply_categories(blog);
+            self.install_required = runtime::needs_install(blog);
+        } else if let Some(file) = blog
+            .files
+            .iter_mut()
+            .find(|file| file.path == doc.entry.path)
+        {
+            doc.entry
+                .classify(self.prefs.categories.get(&doc.entry.path).copied());
+            if self.section == file.section {
+                self.section = doc.entry.section;
+                self.post_category
+                    .take_if(|c| !doc.entry.post_categories.contains(c));
+            }
+            *file = doc.entry.clone();
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    fn new_article(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        self.save(cx)?;
+        let Some(blog) = &self.blog else {
+            return Ok(());
+        };
+        let draft = self.section == Section::Drafts;
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder("文章标题"));
+        let slug = cx.new(|cx| InputState::new(window, cx).placeholder("文件名，默认使用标题"));
+        for input in [&title, &slug] {
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.act(Op::Create, window, cx);
+                }
+            })
+            .detach();
+        }
+        let template = blog
+            .templates
+            .iter()
+            .position(|t| t == if draft { "draft.md" } else { "post.md" });
+        title.update(cx, |s, cx| s.focus(window, cx));
+        self.composer = Some(Composer {
+            title,
+            slug,
+            draft,
+            template,
+        });
+        Ok(())
+    }
+
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let (Some(form), Some(blog)) = (&self.composer, &self.blog) else {
+            return Ok(());
+        };
+        let path = blog.create(
+            &form.title.read(cx).value(),
+            &form.slug.read(cx).value(),
+            form.template
+                .map(|i| blog.templates[i].as_str())
+                .unwrap_or_default(),
+            form.draft,
+        )?;
+        let blog = Blog::open(&blog.root)?;
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.apply_blog(blog, Some(&path), window, cx)?;
+        if ui::sidebar_overlay(window) {
+            self.sidebar = false;
+        }
+        self.editor.update(cx, |e, cx| {
+            let end = e.value().len();
+            e.set_selected_range(end..end, cx);
+        });
+        Ok(())
+    }
+
+    fn close_preview(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.browser.take() {
+            let _ = view.focus_parent();
+        }
+        self.preview = None;
+    }
+
+    fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        self.save(cx)?;
+        let (Some(blog), Some(doc)) = (&self.blog, &self.doc) else {
+            return Ok(());
+        };
+        if !doc.entry.previewable() {
+            return Ok(());
+        }
+        let blog = blog.clone();
+        let path = doc.entry.path.clone();
+        self.background(
+            "正在渲染主题",
+            window,
+            cx,
+            move || Preview::start(&blog, &path),
+            |this, session, window, cx| {
+                this.close_preview();
+                #[cfg(target_os = "macos")]
+                {
+                    let origin = session.url.split('/').take(3).collect::<Vec<_>>().join("/") + "/";
+                    let browser = wry::WebViewBuilder::new()
+                        .with_incognito(true)
+                        .with_url(&session.url)
+                        .with_bounds(ui::web_bounds(window))
+                        .with_navigation_handler(move |url| url.starts_with(&origin))
+                        .build_as_child(window);
+                    match browser {
+                        Ok(view) => this.browser = Some(view),
+                        Err(_) => cx.open_url(&session.url),
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                cx.open_url(&session.url);
+                this.preview = Some(session);
+                Ok(())
+            },
+        );
+        Ok(())
+    }
+
+    fn sync(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        self.save(cx)?;
+        let Some(blog) = self.blog.clone() else {
+            return Ok(());
+        };
+        let entry = self.doc.as_ref().map(|d| d.entry.clone());
+        if op == Op::Publish && self.publish == Publish::Git {
+            let file = entry.context("请先打开要发布的文件")?;
+            self.background(
+                "正在读取文件变更",
+                window,
+                cx,
+                move || PushPlan::load(&blog, &file),
+                |this, plan, window, cx| {
+                    if plan.files.is_empty() && plan.ahead == 0 {
+                        this.notify("没有需要推送的变更", cx);
+                    } else {
+                        window.focus(&this.focus, cx);
+                        this.push_scroll = UniformListScrollHandle::new();
+                        this.push_plan = Some(plan);
+                    }
+                    Ok(())
+                },
+            );
+            return Ok(());
+        }
+        let plan = self.push_plan.take();
+        let (label, success) = match op {
+            Op::Pull => ("正在拉取更新", "已同步远程更新"),
+            Op::Push => ("正在推送", "已推送到远程分支"),
+            Op::Publish => ("正在生成并部署", "Hexo 部署完成"),
+            Op::Install => ("正在安装依赖", "依赖已安装"),
+            _ => ("正在读取博客", "已重新载入"),
+        };
+        self.background(
+            label,
+            window,
+            cx,
+            move || {
+                let mut selected = entry.as_ref().map(|e| e.path.clone());
+                let result = match op {
+                    Op::Pull => runtime::pull(&blog.root),
+                    Op::Install => runtime::install(&blog),
+                    Op::Publish | Op::Push => {
+                        let file = entry.context("请先打开要发布的文件")?;
+                        let original = file.path.clone();
+                        let outcome = if op == Op::Push {
+                            runtime::push(&blog, file, plan.context("请先选择要推送的文件")?)
+                        } else {
+                            runtime::deploy(&blog, file)
+                        };
+                        if let Ok(path) = &outcome {
+                            selected = Some(path.clone());
+                        } else if !original.exists()
+                            && let Ok(name) = original.strip_prefix(blog.source.join("_drafts"))
+                        {
+                            selected = Some(blog.source.join("_posts").join(name));
+                        }
+                        outcome.map(|_| ())
+                    }
+                    _ => Ok(()),
+                };
+                Ok((Blog::open(&blog.root)?, selected, result))
+            },
+            move |this, (blog, selected, result), window, cx| {
+                this.apply_blog(blog, selected.as_deref(), window, cx)?;
+                result?;
+                this.notify(success, cx);
+                Ok(())
+            },
+        );
+        Ok(())
+    }
+
+    fn act(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() && !matches!(op, Op::About | Op::Settings) {
+            return;
+        }
+        if self.push_plan.is_some()
+            && !matches!(op, Op::CheckFile(..) | Op::Push | Op::Cancel | Op::Quit)
+        {
+            return;
+        }
+        if self.switching_blog
+            && !matches!(
+                op,
+                Op::Open
+                    | Op::Recent(_)
+                    | Op::Back
+                    | Op::Cancel
+                    | Op::Mode
+                    | Op::Settings
+                    | Op::About
+                    | Op::Quit
+            )
+        {
+            return;
+        }
+        if self.preview.is_some()
+            && !matches!(
+                op,
+                Op::Back | Op::Preview | Op::External | Op::Cancel | Op::About | Op::Quit
+            )
+        {
+            return;
+        }
+        if !matches!(op, Op::Menu(_)) {
+            self.menu = None;
+        }
+        if let Err(error) = self.perform(op, window, cx) {
+            self.error(error, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn perform(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        use gpui_kit::component::input;
+        match op {
+            Op::Open => self.pick(window, cx),
+            Op::Recent(i) => self.open(self.prefs.recent[i].clone(), window, cx),
+            Op::Home => {
+                self.save(cx)?;
+                self.switching_blog = true;
+                self.notice = None;
+                window.set_window_title("Giorgio Hexo");
+                window.focus(&self.focus, cx);
+            }
+            Op::Mode => {
+                let dark = !cx.theme().is_dark();
+                self.theme_transition = ui::ThemeTransition::capture(window, cx);
+                Theme::change(
+                    if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    Some(window),
+                    cx,
+                );
+                ui::editor_palette(cx);
+                self.changes.recolor(cx);
+                self.prefs.dark = Some(dark);
+                self.prefs.store();
+            }
+            Op::Sidebar => {
+                self.sidebar = !self.sidebar;
+                if !self.sidebar {
+                    self.focus_editor(window, cx);
+                }
+            }
+            Op::Section(section) => self.browse(section, None, window, cx)?,
+            Op::PostCategory(category) => {
+                self.browse(Section::Posts, Some(category), window, cx)?
+            }
+            Op::File(i) => {
+                if let Some(blog) = &self.blog
+                    && let Some(file) = blog.files.get(i)
+                {
+                    self.select(file.clone(), window, cx)?;
+                    if ui::sidebar_overlay(window) {
+                        self.sidebar = false;
+                    }
+                }
+            }
+            Op::New => self.new_article(window, cx)?,
+            Op::Draft(draft) => {
+                if let (Some(form), Some(blog)) = (&mut self.composer, &self.blog) {
+                    form.draft = draft;
+                    form.template = blog
+                        .templates
+                        .iter()
+                        .position(|t| t == if draft { "draft.md" } else { "post.md" });
+                }
+            }
+            Op::Template(i) => {
+                if let Some(form) = &mut self.composer {
+                    form.template = Some(i);
+                }
+            }
+            Op::Create => self.create(window, cx)?,
+            Op::Back | Op::Cancel => {
+                if self.switching_blog {
+                    self.show_blog(window);
+                }
+                self.close_preview();
+                self.composer = None;
+                self.push_plan = None;
+                self.focus_editor(window, cx);
+            }
+            Op::Save => {
+                self.save(cx)?;
+                self.notify("已保存", cx);
+            }
+            Op::Preview => self.preview(window, cx)?,
+            Op::External => {
+                if let Some(p) = &self.preview {
+                    cx.open_url(&p.url);
+                }
+            }
+            Op::CheckFile(index, selected) => {
+                if let Some(plan) = &mut self.push_plan {
+                    if let Some(i) = index {
+                        plan.files[i].selected = selected;
+                    } else {
+                        for file in &mut plan.files {
+                            file.selected = selected;
+                        }
+                    }
+                }
+            }
+            Op::Push if !self.push_plan.as_ref().is_some_and(PushPlan::can_push) => (),
+            Op::Install | Op::Pull | Op::Publish | Op::Push | Op::Refresh => {
+                self.sync(op, window, cx)?
+            }
+            Op::Menu(menu) => self.menu = (self.menu != Some(menu)).then_some(menu),
+            Op::Classify(choice) => {
+                if let (Some(blog), Some(doc)) = (&mut self.blog, &mut self.doc)
+                    && doc.entry.detected.is_some()
+                {
+                    let path = &doc.entry.path;
+                    if let Some(category) = choice {
+                        self.prefs.categories.insert(path.clone(), category);
+                    } else {
+                        self.prefs.categories.remove(path);
+                    }
+                    self.prefs.store();
+                    self.prefs.apply_categories(blog);
+                    doc.entry.classify(choice);
+                    self.section = doc.entry.section;
+                    self.search.update(cx, |s, cx| s.set_value("", window, cx));
+                    self.scroll.set_offset(point(px(0.), px(0.)));
+                }
+            }
+            Op::Method(mode) => {
+                if let Some(blog) = &self.blog {
+                    self.publish = mode;
+                    self.prefs.publication.insert(blog.root.clone(), mode);
+                    self.prefs.store();
+                }
+            }
+            Op::Format(left, right) => {
+                ensure!(
+                    self.doc.as_ref().is_some_and(|d| !d.entry.readonly),
+                    "文件只读"
+                );
+                self.editor.update(cx, |state, cx| {
+                    let range = state.selected_range();
+                    let value = state.selected_value();
+                    let start = range.start + left.len();
+                    state.replace_ranges([(range, format!("{left}{value}{right}"))], window, cx);
+                    state.set_selected_range(start..start + value.len(), cx);
+                    state.focus(window, cx);
+                });
+            }
+            Op::Find | Op::Undo | Op::Redo => {
+                self.focus_editor(window, cx);
+                let action: Box<dyn Action> = match op {
+                    Op::Find => Box::new(input::Search),
+                    Op::Undo => Box::new(input::Undo),
+                    _ => Box::new(input::Redo),
+                };
+                window.dispatch_action(action, cx);
+            }
+            Op::Numbers => {
+                self.numbers = !self.numbers;
+                self.editor
+                    .update(cx, |e, cx| e.set_line_number(self.numbers, window, cx));
+            }
+            Op::Settings => ui::open_settings(window, cx),
+            Op::About => ui::open_about(window, cx),
+            Op::Quit => {
+                if self.can_close(window, cx) {
+                    window.remove_window();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_json(editor: &Entity<EditorState>, text: &str, cx: &mut App) {
+    let state = editor.read(cx);
+    if state.language_name() != "json" {
+        return;
+    }
+    let error = json_diagnostic(text, state.text());
+    editor.update(cx, |state, cx| {
+        state.clear_diagnostic_popover(cx);
+        if let Some(diagnostics) = state.diagnostics_mut() {
+            diagnostics.clear();
+            diagnostics.extend(error);
+        }
+        cx.notify();
+    });
+}
+
+fn json_diagnostic(text: &str, rope: &Rope) -> Option<Diagnostic> {
+    let error = serde_json::from_str::<serde::de::IgnoredAny>(text).err()?;
+    let mut offset = if error.is_eof() {
+        text.trim_end().len().saturating_sub(1)
+    } else {
+        rope.line_start_offset(error.line().saturating_sub(1)) + error.column().saturating_sub(1)
+    };
+    let detail = error.to_string();
+    let message = match detail.split(" at line ").next()? {
+        "key must be a string" | "expected value"
+            if matches!(text.as_bytes().get(offset), Some(b'}' | b']'))
+                && let Some(prefix) = text[..offset].trim_end().strip_suffix(',') =>
+        {
+            offset = prefix.len();
+            "末尾有多余的逗号"
+        }
+        "key must be a string" => "键名需要用双引号包裹",
+        "expected `:`" => "键名后缺少冒号",
+        "expected `,` or `}`" => "缺少逗号或 }",
+        "expected `,` or `]`" => "缺少逗号或 ]",
+        "trailing characters" => "JSON 结尾有多余的内容",
+        "EOF while parsing an object" => "对象缺少 }",
+        "EOF while parsing a list" => "数组缺少 ]",
+        "EOF while parsing a string" => "字符串缺少结束双引号",
+        "expected value" | "EOF while parsing a value" => "缺少有效的 JSON 值",
+        "expected ident" => "应为 true、false 或 null",
+        "invalid escape" => "无效的转义字符",
+        "invalid number" => "数字格式错误",
+        _ => "JSON 格式错误",
+    };
+    let start = rope.offset_to_position(text.floor_char_boundary(offset));
+    let end = Position::new(start.line, start.character + 1);
+    let message = format!(
+        "行 {} 列 {} · {message}",
+        start.line + 1,
+        start.character + 1
+    );
+    Some(Diagnostic::new(start..end, message).with_severity(DiagnosticSeverity::Error))
+}
+
+fn word_count(text: &str) -> usize {
+    let body = text
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---"))
+        .map_or(text, |(_, body)| body);
+    let mut count = 0;
+    let mut word = false;
+    for ch in body.chars() {
+        let ascii = ch.is_ascii_alphanumeric();
+        if ch.is_alphanumeric() && !(ascii && word) {
+            count += 1;
+        }
+        word = ascii;
+    }
+    count
+}
+
+fn editor_bindings() -> [KeyBinding; 2] {
+    ["cmd-d", "ctrl-d"]
+        .map(|key| KeyBinding::new(key, CopyLineDown, Some("Input && mode == editor")))
+}
+
+fn init_editor_languages() {
+    use gpui_kit::component::highlighter::LanguageRegistry;
+
+    let registry = LanguageRegistry::singleton();
+    let mut php = registry.language("php").expect("PHP grammar is enabled");
+    php.language = Some(tree_sitter_php::LANGUAGE_PHP_ONLY.into());
+    php.injections = SharedString::default();
+    registry.register("php", &php);
+    for (alias, language) in [("shell", "bash"), ("vue", "html")] {
+        let grammar = registry
+            .language(language)
+            .expect("editor grammar is enabled");
+        registry.register(alias, &grammar);
+    }
+}
+
+fn main() {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            init_editor_languages();
+            let prefs = Preferences::load();
+            if let Some(dark) = prefs.dark {
+                Theme::change(
+                    if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    None,
+                    cx,
+                );
+            } else {
+                Theme::sync_system_appearance(None, cx);
+            }
+            ui::editor_palette(cx);
+            cx.set_app_identity("app.giorgio.hexo", "Giorgio Hexo");
+            #[cfg(target_os = "macos")]
+            prefs.app_icon.set_dock_icon();
+            cx.set_menus([
+                Menu::new("Giorgio Hexo").items([
+                    MenuItem::action("关于 Giorgio Hexo", ShowAbout),
+                    MenuItem::separator(),
+                    MenuItem::action("设置…", ShowSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("退出 Giorgio Hexo", Quit),
+                ]),
+                Menu::new("文件").items([
+                    MenuItem::action("打开博客目录…", OpenFolder),
+                    MenuItem::action("新建文章…", NewArticle),
+                    MenuItem::action("保存", Save),
+                ]),
+                Menu::new("显示").items([
+                    MenuItem::action("切换侧边栏", ToggleSidebar),
+                    MenuItem::action("切换主题预览", TogglePreview),
+                ]),
+            ]);
+            cx.bind_keys([
+                KeyBinding::new("cmd-,", ShowSettings, None),
+                KeyBinding::new("cmd-o", OpenFolder, None),
+                KeyBinding::new("cmd-n", NewArticle, None),
+                KeyBinding::new("cmd-s", Save, None),
+                KeyBinding::new("cmd-enter", TogglePreview, None),
+                KeyBinding::new("cmd-b", ToggleSidebar, None),
+                KeyBinding::new("cmd-w", Close, None),
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("escape", Escape, None),
+            ]);
+            cx.bind_keys(editor_bindings());
+            let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(360.), px(480.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Giorgio Hexo".into()),
+                    appears_transparent: cfg!(target_os = "macos"),
+                    traffic_light_position: Some(point(px(17.), px(20.))),
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Workspace::new(prefs, window, cx))
+            })
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+}

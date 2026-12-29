@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 216 216" width="1024" height="1024">
+<defs>
+ <linearGradient id="fruit" x1=".22" x2=".68" y2=".85"><stop stop-color="#ff835f"/><stop offset=".44" stop-color="#ff484f"/><stop offset="1" stop-color="#f1154b"/></linearGradient>
+ <linearGradient id="pith"><stop stop-color="#fffec4"/><stop offset=".52" stop-color="#e5ffad"/><stop offset="1" stop-color="#c2ff98"/></linearGradient>
+ <linearGradient id="rind" y1=".35" x2=".98" y2=".79"><stop stop-color="#29dc8f"/><stop offset=".5" stop-color="#03b96f"/><stop offset="1" stop-color="#008367"/></linearGradient>
+ <linearGradient id="paper" x2="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#fff6ed"/></linearGradient>
+ <path id="melon" d="M60 6Q72-.5 84 6L124 28Q136 34.5 136 48V96Q136 109.5 124 116L84 138Q72 144.5 60 138L20 116Q8 109.5 8 96V48Q8 34.5 20 28Z"/>
+ <clipPath id="hex"><use xlink:href="#melon"/></clipPath>
+ <path id="seed" d="M0-7C2.2-7 5.5-.7 5.5 2A5.5 5.5 0 0 1-5.5 2C-5.5-.7-2.2-7 0-7Z" fill="#371c3e"/>
+ <path id="h" d="M36 34 55 45V62L72 72 89 62V45L108 34V90L89 101V82L72 92 55 82V101L36 90Z"/>
+ <linearGradient id="mint" x1=".23" x2=".75" y2="1"><stop stop-color="#fffac7"/><stop offset=".52" stop-color="#a1ffe4"/><stop offset="1" stop-color="#42cbeb"/></linearGradient>
+ <linearGradient id="peach" xlink:href="#mint"><stop stop-color="#fff1bd"/><stop offset=".52" stop-color="#ffb994"/><stop offset="1" stop-color="#ff7992"/></linearGradient>
+ <linearGradient id="midnight" xlink:href="#mint"><stop stop-color="#655ca5"/><stop offset=".52" stop-color="#302950"/><stop offset="1" stop-color="#131831"/></linearGradient>
+ <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="5"/></filter>
+ <linearGradient id="rim" x1=".24" x2=".76" y2="1"><stop stop-color="#fff" stop-opacity=".78"/><stop offset=".46" stop-color="#fff" stop-opacity=".06"/><stop offset=".65" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff" stop-opacity=".36"/></linearGradient>
+</defs>
+<rect width="216" height="216" fill="url(#mint)"/>
+<g transform="translate(36 35)">
+<use xlink:href="#melon" y="5" fill="#085d71" opacity=".27" filter="url(#shadow)"/>
+<g clip-path="url(#hex)">
+ <rect width="144" height="144" fill="url(#fruit)"/>
+ <path d="M0 73Q72 145 144 73V144H0Z" fill="url(#pith)"/>
+ <path d="M0 83Q72 155 144 83V144H0Z" fill="url(#rind)"/>
+ <path d="M0 30 72 72 144 30V0H0Z" fill="#ffa952" opacity=".19"/>
+ <path d="M72 72 144 30V144H72Z" fill="#4b043b" opacity=".13"/>
+</g>
+<use xlink:href="#melon" fill="none" stroke="url(#rim)" stroke-width="1.6"/>
+<path d="M17 45Q17 37 25 33L33 28.5M41 24l.25-.15" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round" opacity=".8"/>
+<use xlink:href="#seed" transform="translate(72 34)"/>
+<use xlink:href="#seed" transform="translate(22 65) rotate(24)"/>
+<use xlink:href="#seed" transform="translate(122 65) rotate(-24)"/>
+<use xlink:href="#h" y="2" fill="#a90638" opacity=".31"/>
+<use xlink:href="#h" fill="url(#paper)"/>
+<path d="m72 72 17-10v20l-17 10z" fill="#ffd2c5"/>
+</g>
+</svg>

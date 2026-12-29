@@ -1,0 +1,148 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows-') && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake libclang-dev pkg-config \
+            libfontconfig1-dev libfreetype6-dev libssl-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libvulkan-dev
+
+      - name: Set up Windows shader compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $compiler) { throw "Windows SDK shader compiler was not found" }
+          "GPUI_FXC_PATH=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up Metal compiler
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: |
+          args=()
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            args+=(--features gpui_platform/x11,gpui_platform/wayland)
+          fi
+          cargo build --locked --release --target "$TARGET" "${args[@]}"
+          package_id=$(cargo pkgid --locked)
+          echo "APP_VERSION=${package_id##*[#@]}" >> "$GITHUB_ENV"
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $archive = "dist/giorgio-hexo-$env:APP_VERSION-$env:TARGET.zip"
+          Compress-Archive -Path "target/$env:TARGET/release/giorgio-hexo.exe" -DestinationPath $archive
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          app="package/Giorgio Hexo.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          cp "target/$TARGET/release/giorgio-hexo" "$app/Contents/MacOS/"
+          cp assets/hexo.icns "$app/Contents/Resources/Hexo.icns"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>app.giorgio.hexo</string>
+            <key>CFBundleName</key><string>Giorgio Hexo</string>
+            <key>CFBundleDisplayName</key><string>Giorgio Hexo</string>
+            <key>CFBundleExecutable</key><string>giorgio-hexo</string>
+            <key>CFBundleIconFile</key><string>Hexo.icns</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$APP_VERSION</string>
+            <key>CFBundleVersion</key><string>$APP_VERSION</string>
+            <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSAppTransportSecurity</key>
+            <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --deep --sign - "$app"
+          ln -s /Applications package/Applications
+          hdiutil create -volname "Giorgio Hexo" -srcfolder package \
+            -ov -format UDZO "dist/giorgio-hexo-$APP_VERSION-$TARGET.dmg"
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          tar -czf "dist/giorgio-hexo-$APP_VERSION-$TARGET.tar.gz" \
+            -C "target/$TARGET/release" giorgio-hexo
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/*
+          if-no-files-found: error
+          archive: false
