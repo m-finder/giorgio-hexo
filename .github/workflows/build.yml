@@ -149,7 +149,7 @@ jobs:
 
   release:
     name: Publish release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-22.04
     permissions:
@@ -161,6 +161,7 @@ jobs:
           pattern: giorgio-hexo-*
           path: dist
           merge-multiple: true
+          skip-decompress: true
 
       - name: Publish release
         env:
