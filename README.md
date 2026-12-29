@@ -2,6 +2,14 @@
 
 面向 Hexo 博客的桌面编辑器，支持文章与草稿管理、Markdown 编辑和本地主题预览。
 
+Windows、macOS 和 Linux 的主题预览均显示在应用内，支持刷新、调整窗口大小和返回编辑。
+预览不会启动外部浏览器；加载失败时会在应用内显示错误，并提供重试。
+
+- Windows：需要 Microsoft Edge WebView2 Runtime，预览数据保存在当前用户的本地应用数据目录。
+- macOS：使用系统自带的 WKWebView。
+- Linux：需要 GTK 3 和 WebKitGTK 4.1，窗口使用 X11；Wayland 桌面需要启用 XWayland。
+  Debian/Ubuntu 可安装 `libgtk-3-0 libwebkit2gtk-4.1-0 xwayland`。
+
 ## 界面预览
 
 ### 文章编辑

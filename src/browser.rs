@@ -1,0 +1,127 @@
+use anyhow::{Context as _, Result};
+use gpui::{Application, Window};
+
+pub struct Browser {
+    view: wry::WebView,
+    // Keep the context alive until after its view has been destroyed.
+    #[cfg(windows)]
+    _context: wry::WebContext,
+}
+
+pub fn application() -> Application {
+    // GPUI's native Wayland windows cannot host WebKitGTK child windows.
+    // XWayland supplies the same embedded child-window support on Wayland desktops.
+    #[cfg(target_os = "linux")]
+    return gpui_platform::linux(gpui::WindowingModes::X11);
+    #[cfg(not(target_os = "linux"))]
+    gpui_kit::application()
+}
+
+impl Browser {
+    pub fn new(window: &Window, url: &str) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if !gtk::is_initialized_main_thread() {
+            // GTK and GPUI must use the same X server, including under XWayland.
+            gtk::gdk::set_allowed_backends("x11");
+            gtk::init().context("无法初始化内嵌预览，请检查 GTK 和 X11/XWayland 环境")?;
+        }
+
+        #[cfg(windows)]
+        let mut context = {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("Giorgio Hexo")
+                .join("WebView2");
+            std::fs::create_dir_all(&base).context("无法创建内嵌预览数据目录")?;
+            wry::WebContext::new(Some(base))
+        };
+        #[cfg(windows)]
+        let builder = wry::WebViewBuilder::new_with_web_context(&mut context);
+        #[cfg(not(windows))]
+        let builder = wry::WebViewBuilder::new();
+
+        let origin = url::Url::parse(url)?.origin();
+        let builder = builder
+            .with_incognito(true)
+            .with_url(url)
+            .with_bounds(crate::ui::web_bounds(window))
+            .with_initialization_script(include_str!("browser.js"))
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_navigation_handler(move |target| {
+                url::Url::parse(&target).is_ok_and(|target| target.origin() == origin)
+            });
+
+        #[cfg(target_os = "linux")]
+        let parent = X11Parent(window);
+        #[cfg(target_os = "linux")]
+        let view = builder.build_as_child(&parent);
+        #[cfg(not(target_os = "linux"))]
+        let view = builder.build_as_child(window);
+
+        #[cfg(windows)]
+        let view =
+            view.context("无法加载内嵌预览，请确认已安装 Microsoft Edge WebView2 Runtime")?;
+        #[cfg(not(windows))]
+        let view = view.context("无法加载内嵌预览")?;
+
+        Ok(Self {
+            view,
+            #[cfg(windows)]
+            _context: context,
+        })
+    }
+
+    pub fn resize(&self, window: &Window) {
+        let _ = self.view.set_bounds(crate::ui::web_bounds(window));
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.view.focus_parent();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn pump_events() {
+    if gtk::is_initialized_main_thread() {
+        for _ in 0..64 {
+            if !gtk::events_pending() {
+                break;
+            }
+            gtk::main_iteration_do(false);
+        }
+    }
+}
+
+// GPUI exposes XCB handles; Wry accepts the equivalent Xlib window ID.
+#[cfg(target_os = "linux")]
+struct X11Parent<'a>(&'a Window);
+
+#[cfg(target_os = "linux")]
+impl wry::raw_window_handle::HasWindowHandle for X11Parent<'_> {
+    fn window_handle(
+        &self,
+    ) -> std::result::Result<
+        wry::raw_window_handle::WindowHandle<'_>,
+        wry::raw_window_handle::HandleError,
+    > {
+        use wry::raw_window_handle::{
+            HandleError, RawWindowHandle, WindowHandle, XlibWindowHandle,
+        };
+
+        let handle = wry::raw_window_handle::HasWindowHandle::window_handle(self.0)?;
+        match handle.as_raw() {
+            RawWindowHandle::Xcb(xcb) => {
+                let mut xlib = XlibWindowHandle::new(xcb.window.get().into());
+                xlib.visual_id = xcb.visual_id.map_or(0, |id| id.get().into());
+                // Both APIs identify the same live X11 window by its XID.
+                // The returned handle borrows the GPUI window through self.
+                Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Xlib(xlib)) })
+            }
+            RawWindowHandle::Xlib(_) => Ok(handle),
+            _ => Err(HandleError::NotSupported),
+        }
+    }
+}

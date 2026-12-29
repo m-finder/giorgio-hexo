@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod blog;
+mod browser;
 mod changes;
 mod preview;
 mod runtime;
@@ -118,7 +119,6 @@ enum Op {
     Cancel,
     Save,
     Preview,
-    External,
     Back,
     Install,
     Pull,
@@ -171,8 +171,10 @@ struct Workspace {
     fade: Option<Task<()>>,
     theme_transition: Option<ui::ThemeTransition>,
     preview: Option<Preview>,
-    #[cfg(target_os = "macos")]
-    browser: Option<wry::WebView>,
+    browser: Option<browser::Browser>,
+    preview_error: Option<String>,
+    #[cfg(target_os = "linux")]
+    browser_events: Option<Task<()>>,
     words: usize,
     nav_scroll: ScrollHandle,
     scroll: ScrollHandle,
@@ -202,6 +204,12 @@ impl Workspace {
             weak.update(cx, |this, cx| this.can_close(window, cx))
                 .unwrap_or(true)
         });
+        cx.observe_window_bounds(window, |this, window, _| {
+            if let Some(browser) = &this.browser {
+                browser.resize(window);
+            }
+        })
+        .detach();
         let mut this = Self {
             prefs,
             focus,
@@ -228,8 +236,10 @@ impl Workspace {
             fade: None,
             theme_transition: None,
             preview: None,
-            #[cfg(target_os = "macos")]
             browser: None,
+            preview_error: None,
+            #[cfg(target_os = "linux")]
+            browser_events: None,
             words: 0,
             nav_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
@@ -593,10 +603,12 @@ impl Workspace {
     }
 
     fn close_preview(&mut self) {
-        #[cfg(target_os = "macos")]
-        if let Some(view) = self.browser.take() {
-            let _ = view.focus_parent();
+        #[cfg(target_os = "linux")]
+        {
+            self.browser_events = None;
         }
+        self.browser = None;
+        self.preview_error = None;
         self.preview = None;
     }
 
@@ -617,22 +629,23 @@ impl Workspace {
             move || Preview::start(&blog, &path),
             |this, session, window, cx| {
                 this.close_preview();
-                #[cfg(target_os = "macos")]
-                {
-                    let origin = session.url.split('/').take(3).collect::<Vec<_>>().join("/") + "/";
-                    let browser = wry::WebViewBuilder::new()
-                        .with_incognito(true)
-                        .with_url(&session.url)
-                        .with_bounds(ui::web_bounds(window))
-                        .with_navigation_handler(move |url| url.starts_with(&origin))
-                        .build_as_child(window);
-                    match browser {
-                        Ok(view) => this.browser = Some(view),
-                        Err(_) => cx.open_url(&session.url),
-                    }
+                match browser::Browser::new(window, &session.url) {
+                    Ok(view) => this.browser = Some(view),
+                    Err(error) => this.preview_error = Some(format!("{error:#}")),
                 }
-                #[cfg(not(target_os = "macos"))]
-                cx.open_url(&session.url);
+                #[cfg(target_os = "linux")]
+                if this.browser.is_some() {
+                    this.browser_events = Some(cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                            if this.update(cx, |_, _| browser::pump_events()).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
                 this.preview = Some(session);
                 Ok(())
             },
@@ -741,7 +754,7 @@ impl Workspace {
         if self.preview.is_some()
             && !matches!(
                 op,
-                Op::Back | Op::Preview | Op::External | Op::Cancel | Op::About | Op::Quit
+                Op::Back | Op::Preview | Op::Cancel | Op::About | Op::Quit
             )
         {
             return;
@@ -834,11 +847,6 @@ impl Workspace {
                 self.notify("已保存", cx);
             }
             Op::Preview => self.preview(window, cx)?,
-            Op::External => {
-                if let Some(p) = &self.preview {
-                    cx.open_url(&p.url);
-                }
-            }
             Op::CheckFile(index, selected) => {
                 if let Some(plan) = &mut self.push_plan {
                     if let Some(i) = index {
@@ -1015,7 +1023,7 @@ fn init_editor_languages() {
 }
 
 fn main() {
-    gpui_kit::application()
+    browser::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);

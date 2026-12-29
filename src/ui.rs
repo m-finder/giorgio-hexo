@@ -16,13 +16,15 @@ pub(super) fn sidebar_overlay(window: &Window) -> bool {
     window.viewport_size().width < px(730.)
 }
 
-#[cfg(target_os = "macos")]
 pub fn web_bounds(window: &Window) -> wry::Rect {
     let size = window.viewport_size();
     wry::Rect {
         position: wry::dpi::LogicalPosition::new(0., TOP).into(),
-        size: wry::dpi::LogicalSize::new(f32::from(size.width), f32::from(size.height) - TOP)
-            .into(),
+        size: wry::dpi::LogicalSize::new(
+            f32::from(size.width).max(1.),
+            (f32::from(size.height) - TOP).max(1.),
+        )
+        .into(),
     }
 }
 
@@ -1729,11 +1731,7 @@ impl Workspace {
             );
         }
         bar = bar.children(
-            [
-                ("刷新预览", I::RefreshCw, Op::Preview),
-                ("在浏览器打开", I::ExternalLink, Op::External),
-            ]
-            .map(|(tip, glyph, op)| {
+            [("刷新预览", I::RefreshCw, Op::Preview)].map(|(tip, glyph, op)| {
                 Button::new(tip)
                     .custom(
                         ButtonCustomVariant::new(cx)
@@ -1757,19 +1755,27 @@ impl Workspace {
             }),
         );
         let body = col().size_full().child(bar);
-        #[cfg(target_os = "macos")]
         if let Some(view) = &self.browser {
-            let _ = view.set_bounds(web_bounds(window));
+            view.resize(window);
             return body;
         }
-        body.child(row().flex_1().justify_center().child(button(
-            "在浏览器中预览",
-            I::ExternalLink,
-            Op::External,
-            true,
-            p,
-            cx,
-        )))
+        body.child(
+            col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(16.))
+                .p(px(24.))
+                .child("无法加载应用内预览")
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(self.preview_error.clone().unwrap_or_default()),
+                )
+                .child(button("重试预览", I::RefreshCw, Op::Preview, true, p, cx)),
+        )
     }
 
     fn layout(&self, window: &Window, p: Colors, cx: &Context<Self>) -> Div {

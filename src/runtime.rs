@@ -11,8 +11,20 @@ use std::{
 };
 use tempfile::TempDir;
 
-fn command(root: &Path, name: &str) -> Command {
+fn hidden_command(name: &str) -> Command {
     let mut cmd = Command::new(name);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn command(root: &Path, name: &str) -> Command {
+    let mut cmd = hidden_command(name);
     let mut paths: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
     paths.extend([
         PathBuf::from("/opt/homebrew/bin"),
@@ -41,7 +53,6 @@ fn command(root: &Path, name: &str) -> Command {
         cmd.env("PATH", path);
     }
     cmd.current_dir(root)
-        .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("NO_COLOR", "1");
     cmd
@@ -175,7 +186,7 @@ fn stop_pull(child: &mut Child) {
         libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
     }
     #[cfg(windows)]
-    let _ = Command::new("taskkill")
+    let _ = hidden_command("taskkill")
         .args(["/PID", &child.id().to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -543,4 +554,36 @@ pub fn deploy(blog: &Blog, mut entry: Entry) -> Result<PathBuf> {
     }
     run(&mut cmd)?;
     Ok(entry.path)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_commands_do_not_allocate_a_console() {
+        const PROBE_FILE: &str = "GIORGIO_HEXO_CONSOLE_PROBE";
+        if let Some(path) = env::var_os(PROBE_FILE) {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetConsoleWindow() -> *mut std::ffi::c_void;
+            }
+            fs::write(path, unsafe { GetConsoleWindow() }.is_null().to_string()).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("console.txt");
+        let executable = env::current_exe().unwrap();
+        let output = command(dir.path(), executable.to_str().unwrap())
+            .args([
+                "--exact",
+                "runtime::tests::background_commands_do_not_allocate_a_console",
+            ])
+            .env(PROBE_FILE, &probe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read_to_string(probe).unwrap(), "true");
+    }
 }
