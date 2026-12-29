@@ -1364,6 +1364,17 @@ fn pull_times_out_stops_the_remote_transport_and_allows_retrying() {
             match socket.read(&mut buffer) {
                 Ok(0) => return true,
                 Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::NotConnected
+                    ) =>
+                {
+                    return true;
+                }
                 Err(_) => return false,
             }
         }
@@ -1395,11 +1406,8 @@ fn pull_preserves_git_errors_and_local_changes() {
     let root = dir.path().canonicalize().unwrap();
     let path = root.join("content/_posts/one.md");
     fs::write(&path, "本地未提交的内容").unwrap();
-    let missing = root.join("missing-remote.git");
-    git(
-        &root,
-        &["remote", "set-url", "origin", missing.to_str().unwrap()],
-    );
+    let missing = url::Url::from_file_path(root.join("missing-remote.git")).unwrap();
+    git(&root, &["remote", "set-url", "origin", missing.as_str()]);
     let head = git(&root, &["rev-parse", "HEAD"]);
     let status = git(&root, &["status", "--porcelain"]);
     let error = runtime::pull(&root).unwrap_err();

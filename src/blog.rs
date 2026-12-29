@@ -563,7 +563,7 @@ impl Blog {
                         .unwrap_or(&path)
                 })
                 .to_string_lossy()
-                .into_owned();
+                .replace('\\', "/");
             let detected = (group == Section::Config
                 && config
                 && !readonly
