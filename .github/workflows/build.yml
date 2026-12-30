@@ -166,8 +166,19 @@ jobs:
           plutil -lint "$app/Contents/Info.plist"
           codesign --force --deep --sign - "$app"
           ln -s /Applications package/Applications
-          hdiutil create -volname "Giorgio Hexo" -srcfolder package \
-            -ov -format UDZO "dist/giorgio-hexo-$APP_VERSION-$TARGET.dmg"
+          dmg="dist/giorgio-hexo-$APP_VERSION-$TARGET.dmg"
+          for attempt in 1 2 3 4 5; do
+            sync
+            if hdiutil create -volname "Giorgio Hexo" -srcfolder package \
+              -ov -format UDZO "$dmg"; then
+              break
+            fi
+            if [[ "$attempt" == 5 ]]; then
+              exit 1
+            fi
+            sleep "$((attempt * 5))"
+          done
+          hdiutil verify "$dmg"
 
       - name: Package Linux
         if: runner.os == 'Linux'
