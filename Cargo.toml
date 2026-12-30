@@ -1,8 +1,17 @@
 [package]
 name = "giorgio-hexo"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 license = "MIT"
+
+[features]
+desktop-tests = []
+
+[[test]]
+name = "desktop"
+path = "tests/desktop.rs"
+harness = false
+required-features = ["desktop-tests"]
 
 [dependencies]
 anyhow = "1"

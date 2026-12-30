@@ -64,12 +64,15 @@ async function run() {
   const root = hexo.config.root
   hexo.config.url = origin + root.replace(/\/$/, '')
   hexo.config.future = true
-  hexo.extend.filter.register('before_generate', () => {
-    const post = hexo.model('Post').findOne({ source: article })
-    if (post && !post.published) {
-      post.published = true
-      hexo.locals.invalidate()
+  const showDrafts = hexo.config.render_drafts
+  hexo.config.render_drafts = true
+  hexo.extend.filter.register('before_generate', async () => {
+    const posts = hexo.model('Post')
+    for (const post of posts.find({ published: false }).toArray()) {
+      if (post.source === article) await posts.updateById(post._id, { published: true })
+      else if (!showDrafts) await posts.removeById(post._id)
     }
+    hexo.locals.invalidate()
   }, 0)
   await hexo.load()
   const doc = ['Post', 'Page'].map(type => hexo.model(type).findOne({source: article})).find(Boolean)

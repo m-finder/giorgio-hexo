@@ -1,8 +1,10 @@
 use anyhow::{Context as _, Result};
 use gpui::{Application, Window};
+use std::{cell::RefCell, rc::Rc};
 
 pub struct Browser {
     view: wry::WebView,
+    origin: Rc<RefCell<url::Origin>>,
     // Keep the context alive until after its view has been destroyed.
     #[cfg(windows)]
     _context: wry::WebContext,
@@ -18,7 +20,12 @@ pub fn application() -> Application {
 }
 
 impl Browser {
-    pub fn new(window: &Window, url: &str) -> Result<Self> {
+    pub fn new(
+        window: &Window,
+        url: &str,
+        bounds: wry::Rect,
+        on_message: impl Fn(&str) + 'static,
+    ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if !gtk::is_initialized_main_thread() {
             // GTK and GPUI must use the same X server, including under XWayland.
@@ -41,16 +48,41 @@ impl Browser {
         #[cfg(not(windows))]
         let builder = wry::WebViewBuilder::new();
 
-        let origin = url::Url::parse(url)?.origin();
+        let origin = Rc::new(RefCell::new(url::Url::parse(url)?.origin()));
+        let navigation_origin = origin.clone();
+        let message_origin = origin.clone();
+        let on_message = Rc::new(on_message);
+        let navigation_message = on_message.clone();
+        let navigate = Rc::new(move |target: String| {
+            let Ok(target) = url::Url::parse(&target) else {
+                return false;
+            };
+            if target.origin() == *navigation_origin.borrow() {
+                return true;
+            }
+            if matches!(target.scheme(), "http" | "https") {
+                navigation_message(target.as_str());
+            }
+            false
+        });
+        let new_window_navigation = navigate.clone();
         let builder = builder
             .with_incognito(true)
             .with_url(url)
-            .with_bounds(crate::ui::web_bounds(window))
+            .with_bounds(bounds)
             .with_initialization_script(include_str!("browser.js"))
-            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-            .with_navigation_handler(move |target| {
-                url::Url::parse(&target).is_ok_and(|target| target.origin() == origin)
-            });
+            .with_ipc_handler(move |request| {
+                if url::Url::parse(&request.uri().to_string())
+                    .is_ok_and(|url| url.origin() == *message_origin.borrow())
+                {
+                    on_message(request.body());
+                }
+            })
+            .with_new_window_req_handler(move |target, _| {
+                new_window_navigation(target);
+                wry::NewWindowResponse::Deny
+            })
+            .with_navigation_handler(move |target| navigate(target));
 
         #[cfg(target_os = "linux")]
         let parent = X11Parent(window);
@@ -67,13 +99,23 @@ impl Browser {
 
         Ok(Self {
             view,
+            origin,
             #[cfg(windows)]
             _context: context,
         })
     }
 
-    pub fn resize(&self, window: &Window) {
-        let _ = self.view.set_bounds(crate::ui::web_bounds(window));
+    pub fn navigate(&self, url: &str) -> Result<()> {
+        let previous = self.origin.replace(url::Url::parse(url)?.origin());
+        if let Err(error) = self.view.load_url(url) {
+            self.origin.replace(previous);
+            return Err(error).context("无法刷新内嵌预览");
+        }
+        Ok(())
+    }
+
+    pub fn resize(&self, bounds: wry::Rect) {
+        let _ = self.view.set_bounds(bounds);
     }
 }
 
@@ -86,8 +128,9 @@ impl Drop for Browser {
 #[cfg(target_os = "linux")]
 pub fn pump_events() {
     if gtk::is_initialized_main_thread() {
+        let started = std::time::Instant::now();
         for _ in 0..64 {
-            if !gtk::events_pending() {
+            if !gtk::events_pending() || started.elapsed() >= std::time::Duration::from_millis(4) {
                 break;
             }
             gtk::main_iteration_do(false);

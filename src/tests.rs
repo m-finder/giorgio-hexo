@@ -362,6 +362,89 @@ fn preview_reports_template_errors_and_rejects_unsupported_themes() {
 }
 
 #[test]
+#[ignore = "installs the Hexo test dependencies; run explicitly in CI"]
+fn installed_hexo_previews_drafts_assets_and_deploys_without_changing_the_blog() {
+    let dir = fixture();
+    let root = dir.path().join("中文 blog with spaces");
+    fs::create_dir(&root).unwrap();
+    for name in ["content", "scaffolds", "themes"] {
+        fs::rename(dir.path().join(name), root.join(name)).unwrap();
+    }
+    fs::write(root.join("_config.yml"), "title: 实际 Hexo\ntheme: ink\nsource_dir: content\nroot: /blog/\npermalink: :title/\npost_asset_folder: true\ndeploy:\n  type: smoke\n").unwrap();
+    fs::write(root.join("package.json"), r#"{"name":"hexo-regression","version":"1.0.0","private":true,"hexo":{"version":"7.3.0"},"dependencies":{"hexo":"7.3.0","hexo-renderer-ejs":"2.0.0","hexo-renderer-marked":"6.3.0"}}"#).unwrap();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(root.join("scripts/deploy.js"), "hexo.extend.deployer.register('smoke', function () { if (!this.route.list().some(path => path.endsWith('index.html'))) throw Error('没有生成页面'); });").unwrap();
+    fs::write(
+        root.join("themes/ink/layout/post.ejs"),
+        "<!doctype html><h1><%= page.title %></h1><%- page.content %>",
+    )
+    .unwrap();
+    fs::write(
+        root.join("themes/ink/layout/page.ejs"),
+        "<!doctype html><h1><%= page.title %></h1><%- page.content %>",
+    )
+    .unwrap();
+    let blog = Blog::open(&root).unwrap();
+    runtime::install(&blog).unwrap();
+    assert!(!runtime::needs_install(&blog));
+    let draft = blog.create("草稿预览", "你好 世界", "", true).unwrap();
+    fs::write(
+        &draft,
+        "---\ntitle: 草稿预览\ndate: 2099-01-01 12:00:00\npublished: false\n---\n**真实渲染**",
+    )
+    .unwrap();
+    fs::write(draft.with_extension("").join("photo.txt"), "文章资源").unwrap();
+    fs::write(
+        blog.source.join("_drafts/hidden.md"),
+        "---\ntitle: 其他草稿\n---\n隐藏正文",
+    )
+    .unwrap();
+    fs::create_dir(blog.source.join("_drafts/hidden")).unwrap();
+    fs::write(blog.source.join("_drafts/hidden/private.txt"), "隐藏资源").unwrap();
+    let original = fs::read_to_string(&draft).unwrap();
+    let blog = Blog::open(&root).unwrap();
+    let package = fs::read(root.join("package.json")).unwrap();
+    let session = runtime::Preview::start(&blog, &draft).unwrap();
+    assert!(session.url.contains("/blog/"), "{}", session.url);
+    let html = preview_request(&session, "");
+    assert!(html.starts_with("HTTP/1.1 200"), "{html}");
+    assert!(
+        html.contains("草稿预览") && html.contains("<strong>真实渲染</strong>"),
+        "{html}"
+    );
+    let asset_url = url::Url::parse(&session.url)
+        .unwrap()
+        .join("photo.txt")
+        .unwrap();
+    let asset = preview_request(&session, asset_url.path().trim_start_matches('/'));
+    assert!(
+        asset.starts_with("HTTP/1.1 200") && asset.contains("文章资源"),
+        "{asset}"
+    );
+    assert!(preview_request(&session, "blog/about/").contains("关于"));
+    assert!(preview_request(&session, "blog/hidden/").starts_with("HTTP/1.1 404"));
+    assert!(preview_request(&session, "blog/hidden/private.txt").starts_with("HTTP/1.1 404"));
+    let host = url::Url::parse(&session.url)
+        .unwrap()
+        .authority()
+        .to_owned();
+    drop(session);
+    assert!(std::net::TcpStream::connect(host).is_err());
+    assert_eq!(fs::read_to_string(&draft).unwrap(), original);
+    let post = blog
+        .files
+        .iter()
+        .find(|entry| entry.section == Section::Posts)
+        .unwrap()
+        .clone();
+    runtime::deploy(&blog, post).unwrap();
+    assert_eq!(fs::read(root.join("package.json")).unwrap(), package);
+    for file in ["public", "db.json", "package-lock.json"] {
+        assert!(!root.join(file).exists(), "{file}");
+    }
+}
+
+#[test]
 fn scans_actual_source_and_active_theme() {
     let dir = fixture();
     fs::write(dir.path().join("themes/ink/_config.yml"), "color: blue").unwrap();
@@ -917,6 +1000,121 @@ fn duplicate_line_shortcuts_only_apply_in_the_editor() {
         assert!(bindings[0].action().partial_eq(&CopyLineDown));
         assert!(keymap.bindings_for_input(&keys, &input).0.is_empty());
     }
+}
+
+#[test]
+fn application_shortcuts_use_the_platform_modifier() {
+    use gpui::{Action, Keymap, Keystroke};
+
+    let keymap = Keymap::new(crate::app_bindings().into());
+    let bindings: [(&str, Box<dyn Action>); 8] = [
+        (",", Box::new(crate::ShowSettings)),
+        ("o", Box::new(crate::OpenFolder)),
+        ("n", Box::new(crate::NewArticle)),
+        ("s", Box::new(crate::Save)),
+        ("enter", Box::new(crate::TogglePreview)),
+        ("b", Box::new(crate::ToggleSidebar)),
+        ("w", Box::new(crate::Close)),
+        ("q", Box::new(crate::Quit)),
+    ];
+    for (key, action) in bindings {
+        let shortcut = format!(
+            "{}-{key}",
+            if cfg!(target_os = "macos") {
+                "cmd"
+            } else {
+                "ctrl"
+            }
+        );
+        let keys = [Keystroke::parse_with_os(&shortcut, gpui::OperatingSystem::Mac).unwrap()];
+        let (bindings, _) = keymap.bindings_for_input(&keys, &[]);
+        assert_eq!(bindings.len(), 1, "{shortcut}");
+        assert!(
+            bindings[0].action().partial_eq(action.as_ref()),
+            "{shortcut}"
+        );
+    }
+}
+
+#[gpui::test]
+fn platform_shortcuts_work_from_the_focused_editor(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext, Focusable};
+    use std::{cell::Cell, rc::Rc};
+
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let article = blog.source.join("_posts/one.md");
+    let original = fs::read_to_string(&article).unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(crate::app_bindings());
+    });
+    let mut workspace = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| crate::Workspace::new(crate::Preferences::default(), window, cx));
+        view.update(cx, |this, cx| {
+            this.apply_blog(blog, Some(&article), window, cx).unwrap();
+            assert!(this.editor.read(cx).focus_handle(cx).is_focused(window));
+            this.editor
+                .update(cx, |editor, cx| editor.set_value("快捷键保存", window, cx));
+            this.doc.as_mut().unwrap().dirty = true;
+        });
+        workspace = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let window: gpui::AnyWindowHandle = window.into();
+    window
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    assert_eq!(fs::read_to_string(&article).unwrap(), original);
+    cx.simulate_keystrokes(
+        window.into(),
+        if cfg!(target_os = "macos") {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        },
+    );
+    assert_eq!(fs::read_to_string(article).unwrap(), "快捷键保存");
+    let workspace = workspace.unwrap();
+    workspace.update(cx, |this, _| this.busy = Some("正在渲染主题"));
+    let preview = Rc::new(Cell::new(false));
+    let resolved = preview.clone();
+    let _subscription = cx.update(|cx| {
+        cx.observe_keystrokes(move |event, _, _| {
+            if event
+                .action
+                .as_ref()
+                .is_some_and(|action| action.partial_eq(&crate::TogglePreview))
+            {
+                resolved.set(true);
+            }
+        })
+    });
+    cx.simulate_keystrokes(
+        window.into(),
+        if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        },
+    );
+    assert!(preview.get());
+    workspace.update(cx, |this, cx| {
+        assert_eq!(this.editor.read(cx).value().as_str(), "快捷键保存");
+        this.busy = None;
+    });
+    cx.simulate_keystrokes(
+        window.into(),
+        if cfg!(target_os = "macos") {
+            "cmd-n"
+        } else {
+            "ctrl-n"
+        },
+    );
+    assert!(workspace.read_with(cx, |this, _| this.composer.is_some()));
 }
 
 #[gpui::test]

@@ -176,6 +176,7 @@ struct Workspace {
     preview: Option<Preview>,
     browser: Option<browser::Browser>,
     preview_error: Option<String>,
+    preview_load: Option<Task<()>>,
     #[cfg(target_os = "linux")]
     browser_events: Option<Task<()>>,
     words: usize,
@@ -209,7 +210,7 @@ impl Workspace {
         });
         cx.observe_window_bounds(window, |this, window, _| {
             if let Some(browser) = &this.browser {
-                browser.resize(window);
+                browser.resize(ui::web_bounds(window));
             }
         })
         .detach();
@@ -241,6 +242,7 @@ impl Workspace {
             preview: None,
             browser: None,
             preview_error: None,
+            preview_load: None,
             #[cfg(target_os = "linux")]
             browser_events: None,
             words: 0,
@@ -606,6 +608,7 @@ impl Workspace {
     }
 
     fn close_preview(&mut self) {
+        self.preview_load = None;
         #[cfg(target_os = "linux")]
         {
             self.browser_events = None;
@@ -631,10 +634,66 @@ impl Workspace {
             cx,
             move || Preview::start(&blog, &path),
             |this, session, window, cx| {
-                this.close_preview();
-                match browser::Browser::new(window, &session.url) {
-                    Ok(view) => this.browser = Some(view),
-                    Err(error) => this.preview_error = Some(format!("{error:#}")),
+                this.preview_load = None;
+                this.preview_error = None;
+                let loaded = if let Some(browser) = &this.browser {
+                    browser.navigate(&session.url)
+                } else {
+                    let app = cx.to_async();
+                    let workspace = cx.weak_entity();
+                    let host = window.window_handle();
+                    browser::Browser::new(
+                        window,
+                        &session.url,
+                        ui::web_bounds(window),
+                        move |message| {
+                            let message = message.to_owned();
+                            let workspace = workspace.clone();
+                            app.spawn(async move |cx| {
+                                let _ = host.update(cx, |_, window, cx| {
+                                    workspace.update(cx, |this, cx| {
+                                        if this.preview.is_none() {
+                                            return;
+                                        }
+                                        match message.as_str() {
+                                            "ready" => this.preview_load = None,
+                                            "back" => this.act(Op::Back, window, cx),
+                                            "refresh" => this.act(Op::Preview, window, cx),
+                                            "quit" => this.act(Op::Quit, window, cx),
+                                            _ => {
+                                                if let Ok(url) = url::Url::parse(&message)
+                                                    && matches!(url.scheme(), "http" | "https")
+                                                {
+                                                    cx.open_url(url.as_str());
+                                                }
+                                            }
+                                        }
+                                    })
+                                });
+                            })
+                            .detach();
+                        },
+                    )
+                    .map(|view| this.browser = Some(view))
+                };
+                if let Err(error) = loaded {
+                    this.browser = None;
+                    this.preview_error = Some(format!("{error:#}"));
+                } else {
+                    this.preview_load = Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(30))
+                            .await;
+                        let _ = this.update_in(cx, |this, _, cx| {
+                            #[cfg(target_os = "linux")]
+                            {
+                                this.browser_events = None;
+                            }
+                            this.browser = None;
+                            this.preview_error = Some("页面加载超时，请重试预览".into());
+                            cx.notify();
+                        });
+                    }));
                 }
                 #[cfg(target_os = "linux")]
                 if this.browser.is_some() {
@@ -1009,6 +1068,25 @@ fn editor_bindings() -> [KeyBinding; 2] {
         .map(|key| KeyBinding::new(key, CopyLineDown, Some("Input && mode == editor")))
 }
 
+fn app_bindings() -> [KeyBinding; 9] {
+    let mac = cfg!(target_os = "macos");
+    [
+        KeyBinding::new(if mac { "cmd-," } else { "ctrl-," }, ShowSettings, None),
+        KeyBinding::new(if mac { "cmd-o" } else { "ctrl-o" }, OpenFolder, None),
+        KeyBinding::new(if mac { "cmd-n" } else { "ctrl-n" }, NewArticle, None),
+        KeyBinding::new(if mac { "cmd-s" } else { "ctrl-s" }, Save, None),
+        KeyBinding::new(
+            if mac { "cmd-enter" } else { "ctrl-enter" },
+            TogglePreview,
+            None,
+        ),
+        KeyBinding::new(if mac { "cmd-b" } else { "ctrl-b" }, ToggleSidebar, None),
+        KeyBinding::new(if mac { "cmd-w" } else { "ctrl-w" }, Close, None),
+        KeyBinding::new(if mac { "cmd-q" } else { "ctrl-q" }, Quit, None),
+        KeyBinding::new("escape", Escape, None),
+    ]
+}
+
 fn init_editor_languages() {
     use gpui_kit::component::highlighter::LanguageRegistry;
 
@@ -1067,17 +1145,7 @@ fn main() {
                     MenuItem::action("切换主题预览", TogglePreview),
                 ]),
             ]);
-            cx.bind_keys([
-                KeyBinding::new("cmd-,", ShowSettings, None),
-                KeyBinding::new("cmd-o", OpenFolder, None),
-                KeyBinding::new("cmd-n", NewArticle, None),
-                KeyBinding::new("cmd-s", Save, None),
-                KeyBinding::new("cmd-enter", TogglePreview, None),
-                KeyBinding::new("cmd-b", ToggleSidebar, None),
-                KeyBinding::new("cmd-w", Close, None),
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("escape", Escape, None),
-            ]);
+            cx.bind_keys(app_bindings());
             cx.bind_keys(editor_bindings());
             let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
             let options = WindowOptions {

@@ -18,12 +18,16 @@ pub(super) fn sidebar_overlay(window: &Window) -> bool {
 
 pub fn web_bounds(window: &Window) -> wry::Rect {
     let size = window.viewport_size();
+    let scale = f64::from(window.scale_factor());
     wry::Rect {
-        position: wry::dpi::LogicalPosition::new(0., TOP).into(),
+        position: wry::dpi::LogicalPosition::new(0., f64::from(TOP))
+            .to_physical::<i32>(scale)
+            .into(),
         size: wry::dpi::LogicalSize::new(
             f32::from(size.width).max(1.),
             (f32::from(size.height) - TOP).max(1.),
         )
+        .to_physical::<u32>(scale)
         .into(),
     }
 }
@@ -310,6 +314,13 @@ fn tool(tip: &'static str, glyph: I, op: Op, p: Colors, cx: &Context<Workspace>)
         .active(move |s| s.bg(p.selected))
         .child(icon(glyph, 16.))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+}
+fn shortcut(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
 }
 fn button(
     label: &'static str,
@@ -871,7 +882,13 @@ impl Workspace {
                 titlebar()
                     .pr(px(9.))
                     .child(space())
-                    .child(tool("打开目录  ⌘O", I::FolderOpen, Op::Open, p, cx))
+                    .child(tool(
+                        shortcut("打开目录  ⌘O", "打开目录  Ctrl+O"),
+                        I::FolderOpen,
+                        Op::Open,
+                        p,
+                        cx,
+                    ))
                     .child(mode(p, cx)),
             )
             .child(
@@ -1057,7 +1074,13 @@ impl Workspace {
                     })
                     .child(space())
                     .child(tool("重新载入", I::RefreshCw, Op::Refresh, p, cx))
-                    .child(tool("新建文章  ⌘N", I::SquarePen, Op::New, p, cx))
+                    .child(tool(
+                        shortcut("新建文章  ⌘N", "新建文章  Ctrl+N"),
+                        I::SquarePen,
+                        Op::New,
+                        p,
+                        cx,
+                    ))
                     .when(overlay, |s| {
                         s.child(tool("收起侧边栏", I::X, Op::Sidebar, p, cx))
                     }),
@@ -1099,7 +1122,7 @@ impl Workspace {
             .border_color(p.line)
             .when(!self.sidebar, |s| s.pl(inset(window)))
             .child(tool(
-                "侧边栏  ⌘B",
+                shortcut("侧边栏  ⌘B", "侧边栏  Ctrl+B"),
                 if self.sidebar {
                     I::PanelLeftClose
                 } else {
@@ -1157,8 +1180,9 @@ impl Workspace {
         if entry.previewable() {
             bar = if width > 540. {
                 bar.child(
-                    button("预览", I::Eye, Op::Preview, false, p, cx)
-                        .tooltip(|w, cx| Tooltip::new("主题预览  ⌘↵").build(w, cx)),
+                    button("预览", I::Eye, Op::Preview, false, p, cx).tooltip(|w, cx| {
+                        Tooltip::new(shortcut("主题预览  ⌘↵", "主题预览  Ctrl+Enter")).build(w, cx)
+                    }),
                 )
             } else {
                 bar.child(tool("预览", I::Eye, Op::Preview, p, cx))
@@ -1309,8 +1333,20 @@ impl Workspace {
             .border_color(p.line);
         if width > 580. || !md {
             bar = bar
-                .child(tool("撤销  ⌘Z", I::Undo2, Op::Undo, p, cx))
-                .child(tool("重做  ⇧⌘Z", I::Redo2, Op::Redo, p, cx));
+                .child(tool(
+                    shortcut("撤销  ⌘Z", "撤销  Ctrl+Z"),
+                    I::Undo2,
+                    Op::Undo,
+                    p,
+                    cx,
+                ))
+                .child(tool(
+                    shortcut("重做  ⇧⌘Z", "重做  Ctrl+Shift+Z"),
+                    I::Redo2,
+                    Op::Redo,
+                    p,
+                    cx,
+                ));
         }
         if md {
             let tick = "\u{60}";
@@ -1343,7 +1379,13 @@ impl Workspace {
                         .when(self.numbers, |s| s.text_color(p.accent)),
                 )
             })
-            .child(tool("查找  ⌘F", I::Search, Op::Find, p, cx))
+            .child(tool(
+                shortcut("查找  ⌘F", "查找  Ctrl+F"),
+                I::Search,
+                Op::Find,
+                p,
+                cx,
+            ))
             .when_some(
                 self.doc.as_ref().filter(|d| d.entry.detected.is_some()),
                 |s, doc| {
@@ -1756,7 +1798,7 @@ impl Workspace {
         );
         let body = col().size_full().child(bar);
         if let Some(view) = &self.browser {
-            view.resize(window);
+            view.resize(web_bounds(window));
             return body;
         }
         body.child(

@@ -24,6 +24,8 @@ fn hidden_command(name: &str) -> Command {
 }
 
 fn command(root: &Path, name: &str) -> Command {
+    #[cfg(windows)]
+    let name = if name == "npm" { "npm.cmd" } else { name };
     let mut cmd = hidden_command(name);
     let mut paths: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
     paths.extend([
@@ -585,5 +587,22 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(fs::read_to_string(probe).unwrap(), "true");
+    }
+
+    #[test]
+    fn npm_batch_command_can_run_without_a_console() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("console.txt");
+        let executable = env::current_exe().unwrap();
+        let script = dir.path().join("probe.cmd");
+        fs::write(&script, "@echo off\r\n\"%GIORGIO_HEXO_PROBE_EXE%\" --exact runtime::tests::background_commands_do_not_allocate_a_console\r\n").unwrap();
+        let output = command(dir.path(), script.to_str().unwrap())
+            .env("GIORGIO_HEXO_PROBE_EXE", executable)
+            .env("GIORGIO_HEXO_CONSOLE_PROBE", &probe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read_to_string(probe).unwrap(), "true");
+        assert!(run(command(dir.path(), "npm").arg("--version")).is_ok());
     }
 }
