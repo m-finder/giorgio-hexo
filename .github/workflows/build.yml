@@ -103,20 +103,14 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build
-        run: |
-          args=()
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            args+=(--features gpui_platform/x11,gpui_platform/wayland)
-          fi
-          cargo build --locked --release --target "$TARGET" "${args[@]}"
-          package_id=$(cargo pkgid --locked)
-          echo "APP_VERSION=${package_id##*[#@]}" >> "$GITHUB_ENV"
-
       - name: Test
         run: |
           node --test tests/browser.test.cjs
-          args=(--features desktop-tests)
+          args=(
+            --features desktop-tests
+            --config 'profile.release.package.gpui.debug-assertions=true'
+            --config 'profile.release.package.gpui-macros.debug-assertions=true'
+          )
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             args+=(--features gpui_platform/x11,gpui_platform/wayland)
             export LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_COMPOSITING_MODE=1
@@ -127,6 +121,16 @@ jobs:
           fi
           cargo test --locked --release --target "$TARGET" --bin giorgio-hexo "${args[@]}" \
             installed_hexo_previews_drafts_assets_and_deploys_without_changing_the_blog -- --ignored --nocapture
+
+      - name: Build
+        run: |
+          args=()
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            args+=(--features gpui_platform/x11,gpui_platform/wayland)
+          fi
+          cargo build --locked --release --target "$TARGET" "${args[@]}"
+          package_id=$(cargo pkgid --locked)
+          echo "APP_VERSION=${package_id##*[#@]}" >> "$GITHUB_ENV"
 
       - name: Package Windows
         if: runner.os == 'Windows'
