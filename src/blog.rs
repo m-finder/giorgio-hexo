@@ -23,6 +23,17 @@ pub enum Section {
 }
 
 impl Section {
+    fn document_directory(self) -> Option<&'static str> {
+        match self {
+            Self::Posts => Some("_posts"),
+            Self::Drafts => Some("_drafts"),
+            Self::Pages => Some(""),
+            Self::Albums => Some("gallery"),
+            Self::Footprints => Some("footprint"),
+            _ => None,
+        }
+    }
+
     pub const ALL: [Self; 9] = [
         Self::Posts,
         Self::Drafts,
@@ -122,6 +133,18 @@ fn extension(path: &Path) -> String {
 }
 
 impl Entry {
+    pub fn can_move_to(&self, section: Section) -> bool {
+        !self.readonly
+            && self.section != section
+            && if self.detected.is_some() {
+                Section::DATA.contains(&section)
+            } else {
+                self.section.document_directory().is_some()
+                    && section.document_directory().is_some()
+                    && self.language() == "markdown"
+            }
+    }
+
     fn detect_data(&mut self, text: &str, has_album_pages: bool) {
         if let Some(section) = data_section(text) {
             self.detected = Some(match section {
@@ -595,6 +618,150 @@ impl Blog {
         Ok(())
     }
 
+    fn managed_file(&self, path: &Path) -> Result<&Entry> {
+        let entry = self
+            .files
+            .iter()
+            .find(|entry| entry.path == path)
+            .context("文件不在当前博客中")?;
+        ensure!(!entry.readonly, "外部主题文件只读");
+        ensure!(path != self.config, "博客主配置文件不能删除或重命名");
+        inside(&self.root, path)?;
+        ensure!(
+            path.symlink_metadata()?.is_file(),
+            "原文件已移动、删除或替换"
+        );
+        Ok(entry)
+    }
+
+    pub fn rename(&self, path: &Path, name: &str) -> Result<PathBuf> {
+        let entry = self.managed_file(path)?;
+        let name = name.trim();
+        ensure!(
+            !name.is_empty()
+                && !name.starts_with('.')
+                && !name.ends_with('.')
+                && !name.contains(|c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c)),
+            "文件名无效"
+        );
+        let mut target = path.with_file_name(name);
+        if target.extension().is_none() {
+            target.set_extension(path.extension().unwrap_or_default());
+        }
+        ensure!(extension(&target) == extension(path), "请保留原文件扩展名");
+        self.relocate(
+            entry,
+            target,
+            "重命名",
+            matches!(entry.section, Section::Posts | Section::Drafts),
+        )
+    }
+
+    pub fn move_to(&self, path: &Path, section: Section) -> Result<PathBuf> {
+        let entry = self.managed_file(path)?;
+        ensure!(
+            entry.detected.is_none() && entry.can_move_to(section),
+            "文件不能移动到此栏目"
+        );
+        let current = if entry.section == Section::Footprints
+            && path.starts_with(self.source.join("footprints"))
+        {
+            self.source.join("footprints")
+        } else {
+            self.source
+                .join(entry.section.document_directory().unwrap())
+        };
+        let relative = path.strip_prefix(&current)?;
+        ensure!(valid_relative(relative), "文件路径无效");
+        if section == Section::Albums {
+            ensure!(
+                relative.with_extension("") != Path::new("index"),
+                "相册首页属于页面栏目"
+            );
+        }
+        if section == Section::Pages {
+            ensure!(
+                !matches!(
+                    relative
+                        .components()
+                        .next()
+                        .and_then(|c| c.as_os_str().to_str()),
+                    Some("_posts" | "_drafts" | "_data" | "gallery" | "footprint" | "footprints")
+                ),
+                "目标路径属于其他栏目"
+            );
+            let mut page = entry.clone();
+            page.section = Section::Pages;
+            read_metadata(&mut page);
+            ensure!(page.section == Section::Pages, "此文件会被识别为模板");
+        }
+        let target = self
+            .source
+            .join(section.document_directory().unwrap())
+            .join(relative);
+        inside(&self.root, &target)?;
+        fs::create_dir_all(target.parent().unwrap())?;
+        self.relocate(entry, target, "移动", true)
+    }
+
+    fn relocate(
+        &self,
+        entry: &Entry,
+        target: PathBuf,
+        operation: &str,
+        with_assets: bool,
+    ) -> Result<PathBuf> {
+        let path = entry.path.as_path();
+        if target == path {
+            return Ok(target);
+        }
+        inside(&self.root, &target)?;
+        let case_only = target.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            && target.canonicalize()? == path.canonicalize()?;
+        let assets = path.with_extension("");
+        let target_assets = target.with_extension("");
+        let move_assets = with_assets && assets.is_dir() && assets != target_assets;
+        if move_assets {
+            inside(&self.root, &assets)?;
+            inside(&self.root, &target_assets)?;
+            ensure!(
+                target_assets.symlink_metadata().is_err()
+                    || case_only && target_assets.canonicalize()? == assets.canonicalize()?,
+                "同名文章资源目录已存在"
+            );
+        }
+        if !case_only {
+            fs::hard_link(path, &target)
+                .with_context(|| format!("无法{operation}，请检查是否重名或没有写入权限"))?;
+        }
+        if move_assets && let Err(error) = fs::rename(&assets, &target_assets) {
+            if !case_only {
+                let _ = fs::remove_file(&target);
+            }
+            return Err(error).with_context(|| format!("无法{operation}文章资源目录"));
+        }
+        let result = if case_only {
+            fs::rename(path, &target)
+        } else {
+            fs::remove_file(path)
+        };
+        if let Err(error) = result {
+            if move_assets {
+                let _ = fs::rename(&target_assets, &assets);
+            }
+            if !case_only {
+                let _ = fs::remove_file(&target);
+            }
+            return Err(error).with_context(|| format!("无法{operation}原文件"));
+        }
+        Ok(target)
+    }
+
+    pub fn delete(&self, path: &Path) -> Result<()> {
+        self.managed_file(path)?;
+        fs::remove_file(path).context("无法删除文件")
+    }
+
     pub fn create(&self, title: &str, slug: &str, template: &str, draft: bool) -> Result<PathBuf> {
         self.check_config()?;
         let title = title.trim();
@@ -640,7 +807,7 @@ impl Blog {
             path.set_extension("md");
         }
         let mut text = if template.is_empty() {
-            "---\ntitle: {{ title }}\ndate: {{ date }}\ntags:\n---\n".to_owned()
+            "---\ntitle: {{ title }}\ndate: {{ date }}\ncategories:\ntags:\n---\n".to_owned()
         } else {
             ensure!(self.templates.iter().any(|t| t == template), "模板不存在");
             let scaffold = self.root.join("scaffolds").join(template);
@@ -656,6 +823,24 @@ impl Blog {
                     .replace(&format!("'{token}'"), &encoded)
                     .replace(&token, if key == "title" { &encoded } else { value });
             }
+        }
+        if let Some(data) = front_matter(&text)
+            && data.is_mapping()
+            && let Some(end) = text.find("\n---")
+        {
+            let newline = if text[..end].ends_with('\r') {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let mut fields = String::new();
+            if data.get("date").is_none() {
+                fields.push_str(&format!("date: {date}{newline}"));
+            }
+            if data.get("categories").is_none() && data.get("category").is_none() {
+                fields.push_str(&format!("categories:{newline}"));
+            }
+            text.insert_str(end + 1, &fields);
         }
         inside(&self.root, &path)?;
         fs::create_dir_all(path.parent().unwrap())?;

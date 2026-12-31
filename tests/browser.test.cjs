@@ -23,13 +23,15 @@ function preview(baseTarget, platform = 'Win32') {
   vm.runInNewContext(script, { window, document, location, URL, navigator: { platform } });
 
   function click(href, options = {}) {
-    const { target, ...eventOptions } = options;
-    const link = { href, target: target || '', hasAttribute: () => false };
+    const { target, download = false, ...eventOptions } = options;
+    const link = { href, target: target || '', hasAttribute: name => name === 'download' && download };
     const event = {
       type: 'click',
       target: { closest: () => link },
       prevented: false,
+      stopped: false,
       preventDefault() { this.prevented = true; },
+      stopImmediatePropagation() { this.stopped = true; },
       ...eventOptions,
     };
     handlers.get(event.type)(event);
@@ -49,22 +51,53 @@ test('theme links requesting another tab navigate inside the preview', () => {
   assert.deepEqual(app.visits, ['http://127.0.0.1:43210/about/']);
 });
 
-test('external popup links are forwarded to native navigation', () => {
+test('external popup links are sent directly to the host', () => {
   const app = preview();
   for (const href of ['https://example.com/', 'http://example.com/']) {
     assert.equal(app.click(href, { target: '_blank' }).prevented, true);
     assert.equal(app.window.open(href), null);
-    assert.deepEqual(app.visits.splice(0), [href, href]);
   }
+  assert.deepEqual(app.messages.slice(1), ['https://example.com/', 'https://example.com/',
+    'http://example.com/', 'http://example.com/']);
+  assert.deepEqual(app.visits, []);
 });
 
-test('external modifier and middle clicks are forwarded to native navigation', () => {
+test('external modifier and middle clicks are sent directly to the host', () => {
   const app = preview();
   for (const options of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true },
     { type: 'auxclick', button: 1 }]) {
     assert.equal(app.click('https://example.com/', options).prevented, true);
   }
-  assert.deepEqual(app.visits, Array(4).fill('https://example.com/'));
+  assert.deepEqual(app.messages.slice(1), Array(4).fill('https://example.com/'));
+  assert.deepEqual(app.visits, []);
+});
+
+test('ordinary friend and Douban links are sent to the host before theme handlers run', () => {
+  const app = preview();
+  const links = ['https://example.org/', 'https://movie.douban.com/subject/123/?from=preview#reviews',
+    'https://book.douban.com/subject/456/', 'https://www.douban.com/game/789/'];
+  for (const href of links) {
+    const event = app.click(href);
+    assert.equal(event.prevented, true);
+    assert.equal(event.stopped, true);
+  }
+  assert.deepEqual(app.messages.slice(1), links);
+  assert.deepEqual(app.visits, []);
+});
+
+test('external links with a download attribute are sent to the host', () => {
+  const app = preview();
+  const href = 'https://movie.douban.com/subject/123/';
+  assert.equal(app.click(href, { target: '_blank', download: true }).prevented, true);
+  assert.deepEqual(app.messages.slice(1), [href]);
+  assert.deepEqual(app.visits, []);
+});
+
+test('same-origin download links keep their default handling', () => {
+  const app = preview();
+  assert.equal(app.click('http://127.0.0.1:43210/photo.jpg', { download: true }).prevented, false);
+  assert.deepEqual(app.messages.slice(1), []);
+  assert.deepEqual(app.visits, []);
 });
 
 test('non-web popup links cannot leave the preview', () => {

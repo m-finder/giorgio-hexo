@@ -13,6 +13,7 @@ use anyhow::{Context as _, Result, ensure};
 use gpui::{prelude::*, *};
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     fs,
     path::PathBuf,
     sync::{
@@ -34,7 +35,7 @@ struct Desktop {
     previous_document: String,
     initialized: bool,
     keyboard: bool,
-    external: bool,
+    external: BTreeSet<String>,
 }
 
 fn bounds(window: &Window, width: f64, height: f64) -> wry::Rect {
@@ -65,6 +66,10 @@ impl Desktop {
     }
 
     fn advance(&mut self, message: &str, window: &mut Window) -> Result<bool> {
+        ensure!(
+            !message.ends_with("/comments/embed"),
+            "Comment iframe was opened externally: {message}"
+        );
         if message == "ready" {
             self.initialized = true;
             return Ok(false);
@@ -73,8 +78,14 @@ impl Desktop {
             self.keyboard = true;
             return Ok(false);
         }
-        if message == "https://example.com/preview" {
-            self.external = true;
+        if matches!(
+            message,
+            "https://example.com/preview"
+                | "https://example.com/friend"
+                | "https://movie.douban.com/subject/123/"
+                | "https://book.douban.com/subject/456/"
+        ) {
+            self.external.insert(message.to_owned());
             return Ok(false);
         }
         ensure!(
@@ -90,6 +101,10 @@ impl Desktop {
         ensure!(
             page["asset"] == "静态资源",
             "Static asset failed to load: {page}"
+        );
+        ensure!(
+            page["comments"] == true,
+            "Comment iframe failed to load: {page}"
         );
         if page["title"] == "预览文章" {
             ensure!(
@@ -165,7 +180,11 @@ impl Desktop {
                     "Reopened bounds: {page}"
                 );
                 ensure!(self.keyboard, "WebView keyboard bridge did not run");
-                ensure!(self.external, "External link was not forwarded to the host");
+                ensure!(
+                    self.external.len() == 4,
+                    "External links were not forwarded to the host: {:?}",
+                    self.external
+                );
                 self.browser = None;
                 self.preview = None;
                 for host in &self.hosts {
@@ -216,14 +235,49 @@ fn main() {
     ] {
         fs::create_dir_all(root.join(folder)).unwrap();
     }
+    let comments = Arc::new(tiny_http::Server::http(("127.0.0.1", 0)).unwrap());
+    let comment_url = format!("http://{}/comments/embed", comments.server_addr());
+    let comment_server = comments.clone();
+    let comment_thread = std::thread::spawn(move || {
+        while let Ok(request) = comment_server.recv() {
+            let response = tiny_http::Response::from_string(
+                "<!doctype html><html><body>Comments<script>parent.postMessage('comments-loaded', '*')</script></body></html>",
+            )
+            .with_header(tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap());
+            let _ = request.respond(response);
+        }
+    });
     let template = r#"<!doctype html><html><head><meta charset="utf-8">
 <link rel="stylesheet" href="<%= url_for('css/main.css') %>"></head>
 <body><h1><%= page.title %></h1><article data-post="<%= is_post() %>"><%- page.content %></article>
+<a href="https://example.com/friend" target="_blank" rel="noopener noreferrer">Friend</a>
+<a href="https://movie.douban.com/subject/123/">Movie</a>
+<a href="https://book.douban.com/subject/456/" download>Book</a>
+<iframe src="COMMENT_URL"></iframe>
 <script>
 const id = Math.random().toString(36);
+let themeClicks = 0;
+document.addEventListener('click', () => themeClicks++);
+const commentsReady = new Promise((resolve, reject) => {
+  const timeout = setTimeout(() => reject(Error('Comment iframe failed to load')), 5000);
+  window.addEventListener('message', event => {
+    const frame = document.querySelector('iframe');
+    if (event.source === frame.contentWindow && event.origin === new URL(frame.src).origin &&
+        event.data === 'comments-loaded') {
+      clearTimeout(timeout);
+      resolve(true);
+    }
+  });
+});
 async function report() {
   try {
     window.open('https://example.com/preview');
+    for (const link of document.querySelectorAll('a')) {
+      if (link.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}))) {
+        throw Error('External link was not intercepted: ' + link.href);
+      }
+    }
+    if (themeClicks) throw Error('External links reached theme click handlers');
     const read = async url => { const r = await fetch(url); if (!r.ok) throw Error(url + ': ' + r.status); return r.text(); };
     const post = document.querySelector('article').dataset.post === 'true';
     window.ipc.postMessage(JSON.stringify({
@@ -232,6 +286,7 @@ async function report() {
       color: getComputedStyle(document.body).color,
       asset: await read('<%= url_for('shared.txt') %>'),
       postAsset: post ? await read('photo.txt') : null,
+      comments: await commentsReady,
       width: innerWidth, height: innerHeight
     }));
     document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}));
@@ -240,7 +295,7 @@ async function report() {
 window.addEventListener('load', report);
 let resizing;
 window.addEventListener('resize', () => { clearTimeout(resizing); resizing = setTimeout(report, 100); });
-</script></body></html>"#;
+</script></body></html>"#.replace("COMMENT_URL", &comment_url);
     for (file, content) in [
         (
             "_config.yml",
@@ -253,8 +308,8 @@ window.addEventListener('resize', () => { clearTimeout(resizing); resizing = set
         ("content/_posts/你好 世界/photo.txt", "文章资源"),
         ("content/about/index.md", "---\ntitle: 关于\n---\n关于内容"),
         ("content/shared.txt", "静态资源"),
-        ("themes/ink/layout/post.ejs", template),
-        ("themes/ink/layout/page.ejs", template),
+        ("themes/ink/layout/post.ejs", template.as_str()),
+        ("themes/ink/layout/page.ejs", template.as_str()),
         (
             "themes/ink/source/css/main.css",
             "body{margin:0;color:rgb(19,47,91)}",
@@ -295,7 +350,7 @@ window.addEventListener('resize', () => { clearTimeout(resizing); resizing = set
                         previous_document: String::new(),
                         initialized: false,
                         keyboard: false,
-                        external: false,
+                        external: BTreeSet::new(),
                     };
                     desktop.open_browser(window, 800., 500.).unwrap();
                     desktop
@@ -337,6 +392,8 @@ window.addEventListener('resize', () => { clearTimeout(resizing); resizing = set
         .detach();
         cx.activate(true);
     });
+    comments.unblock();
+    comment_thread.join().unwrap();
     assert!(
         completed.load(Ordering::SeqCst),
         "Desktop test did not finish"

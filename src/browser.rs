@@ -49,23 +49,7 @@ impl Browser {
         let builder = wry::WebViewBuilder::new();
 
         let origin = Rc::new(RefCell::new(url::Url::parse(url)?.origin()));
-        let navigation_origin = origin.clone();
         let message_origin = origin.clone();
-        let on_message = Rc::new(on_message);
-        let navigation_message = on_message.clone();
-        let navigate = Rc::new(move |target: String| {
-            let Ok(target) = url::Url::parse(&target) else {
-                return false;
-            };
-            if target.origin() == *navigation_origin.borrow() {
-                return true;
-            }
-            if matches!(target.scheme(), "http" | "https") {
-                navigation_message(target.as_str());
-            }
-            false
-        });
-        let new_window_navigation = navigate.clone();
         let builder = builder
             .with_incognito(true)
             .with_url(url)
@@ -78,11 +62,11 @@ impl Browser {
                     on_message(request.body());
                 }
             })
-            .with_new_window_req_handler(move |target, _| {
-                new_window_navigation(target);
-                wry::NewWindowResponse::Deny
-            })
-            .with_navigation_handler(move |target| navigate(target));
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_navigation_handler(|target| {
+                url::Url::parse(&target)
+                    .is_ok_and(|target| matches!(target.scheme(), "http" | "https"))
+            });
 
         #[cfg(target_os = "linux")]
         let parent = X11Parent(window);

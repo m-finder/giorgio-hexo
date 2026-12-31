@@ -917,6 +917,255 @@ fn draft_assets_move_with_the_post() {
 }
 
 #[test]
+fn renames_files_without_changing_content_and_moves_post_assets() {
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = blog.source.join("_posts/one.md");
+    let content = "\u{feff}---\r\ntitle: 测试\r\n---\r\n正文\r\n";
+    fs::write(&path, content).unwrap();
+    fs::create_dir(path.with_extension("")).unwrap();
+    fs::write(path.with_extension("").join("photo.png"), "photo").unwrap();
+    let target = blog.rename(&path, "新的文件名").unwrap();
+    assert_eq!(target, blog.source.join("_posts/新的文件名.md"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), content);
+    assert_eq!(
+        fs::read_to_string(target.with_extension("").join("photo.png")).unwrap(),
+        "photo"
+    );
+    assert!(!path.exists());
+    assert!(!path.with_extension("").exists());
+    let reopened = Blog::open(dir.path()).unwrap();
+    assert!(reopened.files.iter().any(|entry| entry.path == target));
+    assert_eq!(reopened.rename(&target, "新的文件名.md").unwrap(), target);
+}
+
+#[test]
+fn renames_files_and_post_assets_when_only_the_case_changes() {
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = blog.source.join("_posts/one.md");
+    let content = fs::read(&path).unwrap();
+    fs::create_dir(path.with_extension("")).unwrap();
+    fs::write(path.with_extension("").join("photo.png"), "photo").unwrap();
+    let target = blog.rename(&path, "ONE.md").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), content);
+    assert!(target.with_extension("").join("photo.png").is_file());
+    let names: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(names.iter().any(|name| name == "ONE.md"));
+    assert!(names.iter().any(|name| name == "ONE"));
+    assert!(names.iter().all(|name| name != "one.md" && name != "one"));
+}
+
+#[test]
+fn renaming_rejects_invalid_names_and_preserves_existing_files_and_assets() {
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = blog.source.join("_posts/one.md");
+    let original = fs::read(&path).unwrap();
+    for name in [
+        "",
+        "..",
+        "../outside.md",
+        "nested/file.md",
+        "nested\\file.md",
+        ".hidden.md",
+        "invalid?.md",
+        "file.txt",
+    ] {
+        assert!(blog.rename(&path, name).is_err(), "{name}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    let target = path.with_file_name("existing.md");
+    fs::write(&target, "已有文件").unwrap();
+    assert!(blog.rename(&path, "existing.md").is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "已有文件");
+    fs::create_dir(path.with_extension("")).unwrap();
+    let target_assets = path.with_file_name("occupied");
+    fs::create_dir(&target_assets).unwrap();
+    fs::write(target_assets.join("photo.png"), "保留资源").unwrap();
+    assert!(blog.rename(&path, "occupied.md").is_err());
+    assert!(!path.with_file_name("occupied.md").exists());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(target_assets.join("photo.png")).unwrap(),
+        "保留资源"
+    );
+}
+
+#[test]
+fn moves_documents_between_sections_with_their_content_and_assets() {
+    let dir = fixture();
+    let source = dir.path().canonicalize().unwrap().join("content");
+    let mut path = source.join("_posts/2026/日记.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = "\u{feff}---\r\ntitle: 日记\r\ncategories: 随笔\r\n---\r\n正文\r\n";
+    fs::write(&path, original).unwrap();
+    fs::create_dir(path.with_extension("")).unwrap();
+    fs::write(path.with_extension("").join("photo.png"), "照片").unwrap();
+    for (section, directory) in [
+        (Section::Drafts, "_drafts"),
+        (Section::Pages, ""),
+        (Section::Albums, "gallery"),
+        (Section::Footprints, "footprint"),
+        (Section::Posts, "_posts"),
+    ] {
+        let blog = Blog::open(dir.path()).unwrap();
+        let target = blog.move_to(&path, section).unwrap();
+        assert_eq!(target, source.join(directory).join("2026/日记.md"));
+        assert!(!path.exists());
+        assert!(!path.with_extension("").exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(target.with_extension("").join("photo.png")).unwrap(),
+            "照片"
+        );
+        let refreshed = Blog::open(dir.path()).unwrap();
+        assert_eq!(
+            refreshed
+                .files
+                .iter()
+                .find(|file| file.path == target)
+                .unwrap()
+                .section,
+            section
+        );
+        path = target;
+    }
+}
+
+#[test]
+fn moving_files_preserves_existing_files_and_asset_directories() {
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = blog.source.join("_posts/one.md");
+    let original = fs::read(&path).unwrap();
+    fs::create_dir(path.with_extension("")).unwrap();
+    fs::write(path.with_extension("").join("photo.png"), "原资源").unwrap();
+    let target = blog.source.join("_drafts/one.md");
+    fs::create_dir(target.parent().unwrap()).unwrap();
+    fs::write(&target, "保留文件").unwrap();
+    assert!(blog.move_to(&path, Section::Drafts).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "保留文件");
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(target.with_extension("")).unwrap();
+    fs::write(target.with_extension("").join("photo.png"), "保留资源").unwrap();
+    assert!(blog.move_to(&path, Section::Drafts).is_err());
+    assert!(!target.exists());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(path.with_extension("").join("photo.png")).unwrap(),
+        "原资源"
+    );
+    assert_eq!(
+        fs::read_to_string(target.with_extension("").join("photo.png")).unwrap(),
+        "保留资源"
+    );
+}
+
+#[test]
+fn file_moves_only_accept_compatible_sections() {
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let data = blog
+        .files
+        .iter()
+        .find(|file| file.label == "content/_data/site.json")
+        .unwrap();
+    assert!(data.can_move_to(Section::Links));
+    assert!(!data.can_move_to(Section::Posts));
+    let post = blog
+        .files
+        .iter()
+        .find(|file| file.section == Section::Posts)
+        .unwrap();
+    assert!(post.can_move_to(Section::Drafts));
+    assert!(!post.can_move_to(Section::Config));
+    assert!(!post.can_move_to(Section::Posts));
+    let mut readonly = post.clone();
+    readonly.readonly = true;
+    assert!(!readonly.can_move_to(Section::Drafts));
+    assert!(blog.move_to(&blog.config, Section::Links).is_err());
+    assert!(blog.move_to(&post.path, Section::Config).is_err());
+    assert!(blog.move_to(&data.path, Section::Posts).is_err());
+    assert!(post.path.is_file());
+    assert_eq!(fs::read_to_string(&data.path).unwrap(), "{}");
+}
+
+#[test]
+fn moving_footprint_pages_accepts_the_plural_directory() {
+    let dir = fixture();
+    let path = dir.path().join("content/footprints/trip.md");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::write(&path, "---\ntitle: 旅行\n---\n正文").unwrap();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = path.canonicalize().unwrap();
+    let target = blog.move_to(&path, Section::Posts).unwrap();
+    assert_eq!(target, blog.source.join("_posts/trip.md"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn deletes_only_the_selected_file() {
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = blog.source.join("_posts/one.md");
+    fs::create_dir(path.with_extension("")).unwrap();
+    let asset = path.with_extension("").join("photo.png");
+    fs::write(&asset, "photo").unwrap();
+    blog.delete(&path).unwrap();
+    assert!(!path.exists());
+    assert_eq!(fs::read_to_string(asset).unwrap(), "photo");
+    assert!(blog.source.join("about/index.md").is_file());
+    assert!(
+        Blog::open(dir.path())
+            .unwrap()
+            .files
+            .iter()
+            .all(|entry| entry.path != path)
+    );
+}
+
+#[test]
+fn file_operations_protect_the_main_config_and_readonly_files() {
+    let dir = fixture();
+    let mut blog = Blog::open(dir.path()).unwrap();
+    assert!(blog.delete(&blog.config).is_err());
+    assert!(blog.rename(&blog.config, "renamed.yml").is_err());
+    assert!(blog.config.is_file());
+    let path = blog.source.join("_posts/one.md");
+    blog.files
+        .iter_mut()
+        .find(|entry| entry.path == path)
+        .unwrap()
+        .readonly = true;
+    assert!(blog.delete(&path).is_err());
+    assert!(blog.rename(&path, "renamed.md").is_err());
+    assert!(path.is_file());
+    assert!(blog.delete(dir.path()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn file_operations_reject_files_replaced_by_symlinks() {
+    let dir = fixture();
+    let outside = tempdir().unwrap();
+    let outside_file = outside.path().join("outside.md");
+    fs::write(&outside_file, "保留内容").unwrap();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = blog.source.join("_posts/one.md");
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&outside_file, &path).unwrap();
+    assert!(blog.rename(&path, "renamed.md").is_err());
+    assert!(blog.delete(&path).is_err());
+    assert_eq!(fs::read_to_string(outside_file).unwrap(), "保留内容");
+    assert!(path.is_symlink());
+}
+
+#[test]
 fn detects_disk_edits_and_preserves_encoding() {
     let dir = fixture();
     let blog = Blog::open(dir.path()).unwrap();
@@ -1037,6 +1286,152 @@ fn application_shortcuts_use_the_platform_modifier() {
 }
 
 #[gpui::test]
+fn markdown_lists_continue_and_exit_with_enter(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let article = blog.source.join("_posts/one.md");
+    cx.update(gpui_kit::init);
+    let mut workspace = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| crate::Workspace::new(crate::Preferences::default(), window, cx));
+        view.update(cx, |this, cx| {
+            this.apply_blog(blog, Some(&article), window, cx).unwrap();
+        });
+        workspace = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    let window: gpui::AnyWindowHandle = window.into();
+    for (text, prefix) in [
+        ("- 第一项🌿", "- "),
+        ("* 第一项", "* "),
+        ("- [ ] 待办", "- [ ] "),
+        ("- [x] 已完成", "- [ ] "),
+        ("* [X] 已完成", "* [ ] "),
+        ("- 父项\n  * 子项", "  * "),
+    ] {
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.editor.update(cx, |editor, cx| {
+                        editor.set_value(text, window, cx);
+                        editor.set_selected_range(text.len()..text.len(), cx);
+                        editor.focus(window, cx);
+                    });
+                });
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "enter");
+        let continued = format!("{text}\n{prefix}");
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.editor.read(cx).value().as_str(), continued, "{text}");
+            assert_eq!(
+                this.editor.read(cx).selected_range(),
+                continued.len()..continued.len()
+            );
+        });
+        cx.simulate_keystrokes(window.into(), "enter");
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.editor.read(cx).value().as_str(), format!("{text}\n"));
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+            })
+            .unwrap();
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.editor.read(cx).value().as_str(), continued);
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+            })
+            .unwrap();
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.editor.read(cx).value().as_str(), text);
+        });
+    }
+    for (language, key, readonly, expected) in [
+        ("markdown", "shift-enter", false, "- 项目\n"),
+        ("yaml", "enter", false, "- 项目\n"),
+        ("markdown", "enter", true, "- 项目"),
+    ] {
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.doc.as_mut().unwrap().entry.readonly = readonly;
+                    this.editor.update(cx, |editor, cx| {
+                        let text = "- 项目";
+                        editor.set_highlighter(language, cx);
+                        editor.set_value(text, window, cx);
+                        editor.set_selected_range(text.len()..text.len(), cx);
+                    });
+                });
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), key);
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.editor.read(cx).value().as_str(), expected);
+        });
+    }
+}
+
+#[test]
+fn markdown_list_edits_preserve_text_and_line_endings() {
+    for (input, expected) in [
+        (
+            "# 文章🌿\n\n* 第一|二项\n尾",
+            "# 文章🌿\n\n* 第一\n* 二项\n尾",
+        ),
+        ("- [ ]|", ""),
+        ("- 父项\n  * \t| \n尾", "- 父项\n\n尾"),
+        ("- 项目\r\n- 待办|", "- 项目\r\n- 待办\r\n- "),
+        ("- 项目\r\n- [ ] |\r\n尾", "- 项目\r\n\r\n尾"),
+    ] {
+        let cursor = input.find('|').unwrap();
+        let mut text = input.replace('|', "");
+        let (range, replacement) =
+            crate::markdown_list_edit(&text, cursor..cursor).unwrap_or_else(|| panic!("{input}"));
+        text.replace_range(range, &replacement);
+        assert_eq!(text, expected, "{input}");
+    }
+}
+
+#[test]
+fn markdown_list_edits_only_apply_to_list_items() {
+    for input in [
+        "段落 - 文本|",
+        "**粗体**|",
+        "---|",
+        "* * *|",
+        "- - -|",
+        "-文本|",
+        "+ 项目|",
+        "1. 项目|",
+        "- |[ ] 待办",
+        "-| 项目",
+        "```md\n- 示例|\n```",
+        "~~~\n* 示例|\n~~~",
+        "- 父项\n  ```\n  - 示例|\n  ```",
+        "    - 示例|",
+        "<pre>\n- 示例|\n</pre>",
+        "---\ntags:\n  - 标签|\n---\n正文",
+    ] {
+        let cursor = input.find('|').unwrap();
+        let text = input.replace('|', "");
+        assert!(
+            crate::markdown_list_edit(&text, cursor..cursor).is_none(),
+            "{input}"
+        );
+    }
+    assert!(crate::markdown_list_edit("- 项目", 2..8).is_none());
+}
+
+#[gpui::test]
 fn platform_shortcuts_work_from_the_focused_editor(cx: &mut gpui::TestAppContext) {
     use gpui::{AppContext, Focusable};
     use std::{cell::Cell, rc::Rc};
@@ -1118,8 +1513,16 @@ fn platform_shortcuts_work_from_the_focused_editor(cx: &mut gpui::TestAppContext
 }
 
 #[gpui::test]
-fn switching_to_pages_selects_the_first_file(cx: &mut gpui::TestAppContext) {
+fn switching_to_drafts_and_pages_selects_the_first_file(cx: &mut gpui::TestAppContext) {
     let dir = fixture();
+    fs::create_dir(dir.path().join("content/_drafts")).unwrap();
+    let draft_content = "---\ntitle: 草稿\ndate: 2026-12-12 11:30:00\n---\n草稿正文";
+    fs::write(dir.path().join("content/_drafts/one.md"), draft_content).unwrap();
+    fs::write(
+        dir.path().join("content/_drafts/two.md"),
+        "---\ntitle: 另一篇草稿\ndate: 2026-12-11 11:30:00\n---\n",
+    )
+    .unwrap();
     fs::create_dir(dir.path().join("content/contact")).unwrap();
     fs::write(
         dir.path().join("content/contact/index.md"),
@@ -1127,6 +1530,7 @@ fn switching_to_pages_selects_the_first_file(cx: &mut gpui::TestAppContext) {
     )
     .unwrap();
     let blog = Blog::open(dir.path()).unwrap();
+    let first_draft = blog.source.join("_drafts/one.md");
     let first_page = blog.source.join("about/index.md");
     cx.update(gpui_kit::init);
     let workspace = cx
@@ -1141,6 +1545,12 @@ fn switching_to_pages_selects_the_first_file(cx: &mut gpui::TestAppContext) {
                 workspace.doc.as_ref().unwrap().entry.section,
                 Section::Posts
             );
+            workspace
+                .perform(crate::Op::Section(Section::Drafts), window, cx)
+                .unwrap();
+            assert_eq!(workspace.section, Section::Drafts);
+            assert_eq!(workspace.doc.as_ref().unwrap().entry.path, first_draft);
+            assert_eq!(workspace.editor.read(cx).value().as_str(), draft_content);
             workspace
                 .perform(crate::Op::Section(Section::Pages), window, cx)
                 .unwrap();
@@ -1187,6 +1597,351 @@ fn empty_sections_clear_the_open_document(cx: &mut gpui::TestAppContext) {
                     "{section:?} kept the previous document"
                 );
             }
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn file_context_menu_targets_the_right_clicked_file(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext, Focusable, MouseButton, VisualTestContext, point, px, size};
+
+    cx.update(gpui_kit::init);
+    for width in [1440., 1024., 768., 390.] {
+        let dir = fixture();
+        let blog = Blog::open(dir.path()).unwrap();
+        let selected = blog.source.join("_posts/one.md");
+        let target = blog.source.join("_posts/other.md");
+        fs::write(
+            &target,
+            "---\ntitle: 另一个文件\ndate: 2026-12-11 11:30:00\n---\n目标内容",
+        )
+        .unwrap();
+        let blog = Blog::open(dir.path()).unwrap();
+        let original = fs::read_to_string(&selected).unwrap();
+        let mut workspace = None;
+        let window = cx.open_window(size(px(width), px(800.)), |window, cx| {
+            let view =
+                cx.new(|cx| crate::Workspace::new(crate::Preferences::default(), window, cx));
+            view.update(cx, |this, cx| {
+                this.apply_blog(blog, Some(&selected), window, cx).unwrap();
+            });
+            workspace = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let nav_width = (width * 0.18).round().clamp(164., 226.);
+        let sidebar_width = if width < 730. {
+            width.min(nav_width + 268.)
+        } else {
+            nav_width + (width * 0.23).round().clamp(206., 300.)
+        };
+        let position = point(px(sidebar_width - 20.), px(125.));
+        for (keys, rename) in [("down down enter", false), ("down enter", true)] {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            visual.simulate_mouse_down(position, MouseButton::Right, Default::default());
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            visual.simulate_keystrokes(keys);
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| match this.file_dialog.as_ref() {
+                    Some(crate::FileDialog::Rename { entry, name }) if rename => {
+                        assert_eq!(entry.path, target, "{width}");
+                        assert!(name.read(cx).focus_handle(cx).is_focused(window));
+                    }
+                    Some(crate::FileDialog::Delete(entry)) if !rename => {
+                        assert_eq!(entry.path, target, "{width}");
+                    }
+                    _ => panic!("Missing file context dialog at width {width}"),
+                });
+            });
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.act(crate::Op::Cancel, window, cx);
+                    let file = this
+                        .blog
+                        .as_ref()
+                        .unwrap()
+                        .files
+                        .iter()
+                        .find(|file| file.path == selected)
+                        .unwrap()
+                        .clone();
+                    this.select(file, window, cx).unwrap();
+                });
+            });
+            assert!(target.is_file());
+            assert_eq!(fs::read_to_string(&selected).unwrap(), original);
+        }
+    }
+}
+
+#[gpui::test]
+fn dragging_a_scrolled_file_only_renders_visible_rows_and_keeps_the_grab_position(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext, MouseButton, ScrollStrategy, VisualTestContext, point, px, size};
+
+    let dir = fixture();
+    let original = dir.path().join("content/_posts/other.md");
+    fs::write(&original, "---\ntitle: 列表末尾\n---\n目标内容").unwrap();
+    let mut blog = Blog::open(dir.path()).unwrap();
+    let original = blog.source.join("_posts/other.md");
+    let selected = blog.source.join("_posts/one.md");
+    let dragged = blog
+        .files
+        .iter()
+        .find(|file| file.path == original)
+        .unwrap()
+        .clone();
+    let template = blog
+        .files
+        .iter()
+        .find(|file| file.path == selected)
+        .unwrap()
+        .clone();
+    blog.files.retain(|file| file.path != original);
+    for i in 0..1000 {
+        blog.files.push(crate::Entry {
+            path: blog.source.join(format!("_posts/virtual-{i:04}.md")),
+            label: format!("content/_posts/virtual-{i:04}.md"),
+            title: format!("文章 {i}"),
+            ..template.clone()
+        });
+    }
+    blog.files.push(dragged);
+    let last_row = blog
+        .files
+        .iter()
+        .filter(|file| file.section == Section::Posts)
+        .count()
+        - 1;
+    let target = blog.source.join("_drafts/other.md");
+    cx.update(gpui_kit::init);
+    let mut workspace = None;
+    let window = cx.open_window(size(px(1440.), px(800.)), |window, cx| {
+        let view = cx.new(|cx| crate::Workspace::new(crate::Preferences::default(), window, cx));
+        view.update(cx, |this, cx| {
+            this.apply_blog(blog, Some(&selected), window, cx).unwrap();
+        });
+        workspace = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("file-content/_posts/one.md").is_some());
+    assert!(
+        visual
+            .debug_bounds("file-content/_posts/virtual-0999.md")
+            .is_none()
+    );
+    assert!(
+        visual
+            .debug_bounds("file-content/_posts/other.md")
+            .is_none()
+    );
+    visual.update(|_, cx| {
+        workspace.update(cx, |this, cx| {
+            this.scroll
+                .scroll_to_item_strict(last_row, ScrollStrategy::Top);
+            cx.notify();
+        });
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("file-content/_posts/one.md").is_none());
+    let source = visual.debug_bounds("file-content/_posts/other.md").unwrap();
+    let pointer = visual.debug_bounds("section-草稿").unwrap().center();
+    let lifted = source.center() + point(px(15.), px(0.));
+    visual.simulate_mouse_move(source.center(), None, Default::default());
+    visual.simulate_mouse_down(source.center(), MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(lifted, MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(pointer, MouseButton::Left, Default::default());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let preview = visual.debug_bounds("dragged-file").unwrap();
+    assert_eq!(preview.origin, pointer - (lifted - source.origin));
+    assert_eq!(preview.size, source.size);
+    assert!(visual.debug_bounds("file-content/_posts/one.md").is_none());
+    visual.simulate_mouse_up(pointer, MouseButton::Left, Default::default());
+    assert!(!original.exists());
+    assert!(target.is_file());
+    workspace.read_with(cx, |this, _| {
+        assert_eq!(this.doc.as_ref().unwrap().entry.path, target);
+    });
+}
+
+#[gpui::test]
+fn dragging_files_to_sections_moves_the_dragged_file_and_saves_edits(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext, MouseButton, VisualTestContext, point, px, size};
+
+    fn drag(visual: &mut VisualTestContext, source: &'static str, target: &'static str) {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let source = visual.debug_bounds(source).unwrap().center();
+        let target = visual.debug_bounds(target).unwrap().center();
+        visual.simulate_mouse_move(source, None, Default::default());
+        visual.simulate_mouse_down(source, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            source + point(px(15.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        visual.simulate_mouse_move(target, MouseButton::Left, Default::default());
+        visual.update(|_, cx| assert!(cx.has_active_drag()));
+        visual.simulate_mouse_up(target, MouseButton::Left, Default::default());
+    }
+
+    cx.update(gpui_kit::init);
+    for (width, height) in [(1440., 800.), (390., 600.)] {
+        let dir = fixture();
+        fs::write(
+            dir.path().join("content/_posts/other.md"),
+            "---\ntitle: 另一个文件\ndate: 2026-12-11 11:30:00\n---\n目标内容",
+        )
+        .unwrap();
+        let blog = Blog::open(dir.path()).unwrap();
+        let selected = blog.source.join("_posts/one.md");
+        let original = blog.source.join("_posts/other.md");
+        let target = blog.source.join("_drafts/other.md");
+        let mut workspace = None;
+        let window = cx.open_window(size(px(width), px(height)), |window, cx| {
+            let view =
+                cx.new(|cx| crate::Workspace::new(crate::Preferences::default(), window, cx));
+            view.update(cx, |this, cx| {
+                this.apply_blog(blog, Some(&selected), window, cx).unwrap();
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_value("原文编辑内容", window, cx);
+                });
+                this.doc.as_mut().unwrap().dirty = true;
+            });
+            workspace = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        drag(&mut visual, "file-content/_posts/other.md", "section-配置");
+        assert!(original.is_file());
+        assert!(!target.exists());
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.doc.as_ref().unwrap().entry.path, selected);
+        });
+        drag(&mut visual, "file-content/_posts/other.md", "section-草稿");
+        assert!(!original.exists());
+        assert_eq!(fs::read_to_string(&selected).unwrap(), "原文编辑内容");
+        visual.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                assert_eq!(this.section, Section::Drafts);
+                assert_eq!(this.doc.as_ref().unwrap().entry.path, target);
+                assert!(this.editor.read(cx).value().contains("目标内容"));
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_value("移动后继续编辑", window, cx);
+                });
+                this.doc.as_mut().unwrap().dirty = true;
+            });
+        });
+        drag(&mut visual, "file-content/_drafts/other.md", "section-文章");
+        assert!(!target.exists());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "移动后继续编辑");
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.section, Section::Posts);
+            assert_eq!(this.doc.as_ref().unwrap().entry.path, original);
+            assert_eq!(this.editor.read(cx).value().as_str(), "移动后继续编辑");
+            assert!(this.autosave.is_none());
+        });
+    }
+}
+
+#[gpui::test]
+fn renaming_the_open_file_saves_edits_and_updates_the_workspace(cx: &mut gpui::TestAppContext) {
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = blog.source.join("_posts/one.md");
+    let target = path.with_file_name("重命名.md");
+    cx.update(gpui_kit::init);
+    let workspace = cx
+        .add_window(|window, cx| crate::Workspace::new(crate::Preferences::default(), window, cx));
+    workspace
+        .update(cx, |workspace, window, cx| {
+            workspace.apply_blog(blog, Some(&path), window, cx).unwrap();
+            workspace.editor.update(cx, |editor, cx| {
+                editor.set_value("编辑后的内容", window, cx)
+            });
+            workspace.doc.as_mut().unwrap().dirty = true;
+            workspace
+                .perform(crate::Op::Rename(path.clone()), window, cx)
+                .unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "编辑后的内容");
+            let Some(crate::FileDialog::Rename { name, .. }) = &workspace.file_dialog else {
+                panic!("Missing rename dialog");
+            };
+            let name = name.clone();
+            name.update(cx, |input, cx| input.set_value("重命名.md", window, cx));
+            workspace.act(crate::Op::Home, window, cx);
+            assert!(!workspace.switching_blog);
+            workspace
+                .perform(crate::Op::ConfirmFile, window, cx)
+                .unwrap();
+            assert!(!path.exists());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "编辑后的内容");
+            assert_eq!(workspace.doc.as_ref().unwrap().entry.path, target);
+            assert_eq!(workspace.editor.read(cx).value().as_str(), "编辑后的内容");
+            assert!(workspace.file_dialog.is_none());
+            assert!(workspace.autosave.is_none());
+            workspace
+                .editor
+                .update(cx, |editor, cx| editor.set_value("继续编辑", window, cx));
+            workspace.doc.as_mut().unwrap().dirty = true;
+            workspace.save(cx).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), "继续编辑");
+            assert!(!path.exists());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn deleting_requires_confirmation_and_clears_the_last_document(cx: &mut gpui::TestAppContext) {
+    let dir = fixture();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = blog.source.join("_posts/one.md");
+    cx.update(gpui_kit::init);
+    let workspace = cx
+        .add_window(|window, cx| crate::Workspace::new(crate::Preferences::default(), window, cx));
+    workspace
+        .update(cx, |workspace, window, cx| {
+            workspace.apply_blog(blog, Some(&path), window, cx).unwrap();
+            workspace
+                .perform(crate::Op::Delete(path.clone()), window, cx)
+                .unwrap();
+            assert!(path.is_file());
+            assert!(matches!(
+                workspace.file_dialog,
+                Some(crate::FileDialog::Delete(_))
+            ));
+            workspace.perform(crate::Op::Cancel, window, cx).unwrap();
+            assert!(path.is_file());
+            assert!(workspace.file_dialog.is_none());
+            workspace.editor.update(cx, |editor, cx| {
+                editor.set_value("待删除的内容", window, cx)
+            });
+            workspace.doc.as_mut().unwrap().dirty = true;
+            workspace
+                .perform(crate::Op::Delete(path.clone()), window, cx)
+                .unwrap();
+            workspace
+                .perform(crate::Op::ConfirmFile, window, cx)
+                .unwrap();
+            assert!(!path.exists());
+            assert!(workspace.doc.is_none());
+            assert!(workspace.autosave.is_none());
+            assert!(workspace.file_dialog.is_none());
+            assert_eq!(workspace.section, Section::Posts);
+            workspace.save(cx).unwrap();
+            assert!(!path.exists());
         })
         .unwrap();
 }

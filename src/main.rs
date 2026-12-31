@@ -19,7 +19,7 @@ use gpui::{actions, prelude::*, *};
 use gpui_kit::component::{
     ActiveTheme, Theme, ThemeMode,
     highlighter::{Diagnostic, DiagnosticSeverity},
-    input::{CopyLineDown, EditorState, InputEvent, InputState, Position, Rope, RopeExt},
+    input::{CopyLineDown, EditorState, Enter, InputEvent, InputState, Position, Rope, RopeExt},
 };
 use runtime::{Preview, Publish, PushPlan};
 use std::{
@@ -114,11 +114,15 @@ enum Op {
     Section(Section),
     PostCategory(PostCategory),
     File(usize),
+    MoveFile(PathBuf, Section),
     Refresh,
     New,
     Draft(bool),
     Template(usize),
     Create,
+    Rename(PathBuf),
+    Delete(PathBuf),
+    ConfirmFile,
     Cancel,
     Save,
     Preview,
@@ -148,6 +152,14 @@ struct Composer {
     template: Option<usize>,
 }
 
+enum FileDialog {
+    Rename {
+        entry: Entry,
+        name: Entity<InputState>,
+    },
+    Delete(Entry),
+}
+
 struct Workspace {
     prefs: Preferences,
     focus: FocusHandle,
@@ -160,6 +172,7 @@ struct Workspace {
     editor: Entity<EditorState>,
     search: Entity<InputState>,
     composer: Option<Composer>,
+    file_dialog: Option<FileDialog>,
     section: Section,
     post_category: Option<PostCategory>,
     sidebar: bool,
@@ -181,7 +194,7 @@ struct Workspace {
     browser_events: Option<Task<()>>,
     words: usize,
     nav_scroll: ScrollHandle,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
 }
 
 impl Workspace {
@@ -198,7 +211,7 @@ impl Workspace {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索标题或文件名"));
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.scroll.set_offset(point(px(0.), px(0.)));
+                this.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
                 cx.notify();
             }
         })
@@ -226,6 +239,7 @@ impl Workspace {
             editor: cx.new(|cx| EditorState::new(window, cx)),
             search,
             composer: None,
+            file_dialog: None,
             section: Section::Posts,
             post_category: None,
             sidebar: true,
@@ -247,7 +261,7 @@ impl Workspace {
             browser_events: None,
             words: 0,
             nav_scroll: ScrollHandle::new(),
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
         };
         if let Some(path) = env::args_os()
             .nth(1)
@@ -374,6 +388,7 @@ impl Workspace {
     ) -> Result<()> {
         self.close_preview();
         self.composer = None;
+        self.file_dialog = None;
         self.menu = None;
         self.prefs.apply_categories(&mut blog);
         self.branch = runtime::branch(&blog.root).ok();
@@ -404,7 +419,7 @@ impl Workspace {
         self.blog = Some(blog);
         self.show_blog(window);
         self.doc = None;
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         if let Some(entry) = entry {
             self.select(entry, window, cx)?;
         } else {
@@ -438,7 +453,8 @@ impl Workspace {
                 let single_data = section != Section::Config
                     && Section::DATA.contains(&section)
                     && files.next().is_none();
-                if (matches!(section, Section::Posts | Section::Pages) || single_data)
+                if (matches!(section, Section::Posts | Section::Drafts | Section::Pages)
+                    || single_data)
                     && self
                         .doc
                         .as_ref()
@@ -455,7 +471,7 @@ impl Workspace {
         self.section = section;
         self.post_category = category;
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         Ok(())
     }
 
@@ -520,6 +536,31 @@ impl Workspace {
         } else {
             window.focus(&self.focus, cx);
         }
+    }
+
+    fn continue_markdown_list(
+        &mut self,
+        action: &Enter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.editor.read(cx);
+        if action.secondary
+            || action.shift
+            || editor.language_name() != "markdown"
+            || !editor.is_editable()
+            || editor.is_composing()
+            || !editor.focus_handle(cx).is_focused(window)
+            || editor.selections().len() != 1
+        {
+            return;
+        }
+        let Some(edit) = markdown_list_edit(&editor.value(), editor.selected_range()) else {
+            return;
+        };
+        self.editor
+            .update(cx, |editor, cx| editor.replace_ranges([edit], window, cx));
+        cx.stop_propagation();
     }
 
     fn save(&mut self, cx: &mut Context<Self>) -> Result<()> {
@@ -604,6 +645,148 @@ impl Workspace {
             let end = e.value().len();
             e.set_selected_range(end..end, cx);
         });
+        Ok(())
+    }
+
+    fn can_move_files(&self) -> bool {
+        self.busy.is_none()
+            && self.composer.is_none()
+            && self.file_dialog.is_none()
+            && self.push_plan.is_none()
+            && self.preview.is_none()
+            && !self.switching_blog
+    }
+
+    fn move_file(
+        &mut self,
+        path: &Path,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if !self.can_move_files() {
+            return Ok(());
+        }
+        self.save(cx)?;
+        let Some(blog) = &self.blog else {
+            return Ok(());
+        };
+        let entry = blog
+            .files
+            .iter()
+            .find(|entry| entry.path == path)
+            .context("文件不在当前博客中")?
+            .clone();
+        ensure!(entry.can_move_to(section), "文件不能移动到此栏目");
+        if entry.detected.is_some() {
+            self.select(entry, window, cx)?;
+            self.perform(Op::Classify(Some(section)), window, cx)?;
+        } else {
+            let target = blog.move_to(path, section)?;
+            let root = blog.root.clone();
+            self.autosave = None;
+            self.doc = None;
+            let blog = Blog::open(&root)?;
+            self.apply_blog(blog, Some(&target), window, cx)?;
+        }
+        self.post_category = None;
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.notify(format!("已移动到{}", section.name()), cx);
+        Ok(())
+    }
+
+    fn manage_file(
+        &mut self,
+        path: PathBuf,
+        rename: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some(blog) = &self.blog else {
+            return Ok(());
+        };
+        let Some(entry) = blog.files.iter().find(|entry| entry.path == path).cloned() else {
+            return Ok(());
+        };
+        ensure!(!entry.readonly, "外部主题文件只读");
+        ensure!(entry.path != blog.config, "博客主配置文件不能删除或重命名");
+        if self.doc.as_ref().is_none_or(|doc| doc.entry.path != path) {
+            self.select(entry, window, cx)?;
+        }
+        if rename {
+            self.save(cx)?;
+        }
+        let entry = self.doc.as_ref().unwrap().entry.clone();
+        self.file_dialog = Some(if rename {
+            let filename = entry.path.file_name().unwrap_or_default().to_string_lossy();
+            let name = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("新文件名")
+                    .default_value(filename.into_owned())
+            });
+            cx.subscribe_in(&name, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.act(Op::ConfirmFile, window, cx);
+                }
+            })
+            .detach();
+            name.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.set_selected_range(0..entry.path.file_stem().unwrap_or_default().len(), cx);
+            });
+            FileDialog::Rename { entry, name }
+        } else {
+            window.focus(&self.focus, cx);
+            FileDialog::Delete(entry)
+        });
+        Ok(())
+    }
+
+    fn confirm_file(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let Some(form) = &self.file_dialog else {
+            return Ok(());
+        };
+        let (entry, name) = match form {
+            FileDialog::Rename { entry, name } => {
+                (entry.clone(), Some(name.read(cx).value().to_string()))
+            }
+            FileDialog::Delete(entry) => (entry.clone(), None),
+        };
+        if name.is_some() {
+            self.save(cx)?;
+        }
+        let Some(blog) = &self.blog else {
+            return Ok(());
+        };
+        let selected = if let Some(name) = name {
+            Some(blog.rename(&entry.path, &name)?)
+        } else {
+            blog.delete(&entry.path)?;
+            None
+        };
+        if let Some(category) = self.prefs.categories.remove(&entry.path) {
+            if let Some(path) = &selected {
+                self.prefs.categories.insert(path.clone(), category);
+            }
+            self.prefs.store();
+        }
+        self.autosave = None;
+        self.doc = None;
+        self.changes = Changes::default();
+        self.words = 0;
+        self.file_dialog = None;
+        let blog = Blog::open(&blog.root)?;
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.apply_blog(blog, selected.as_deref(), window, cx)?;
+        self.notify(
+            if selected.is_some() {
+                "已重命名"
+            } else {
+                "已删除文件"
+            },
+            cx,
+        );
         Ok(())
     }
 
@@ -798,6 +981,14 @@ impl Workspace {
         {
             return;
         }
+        if self.file_dialog.is_some()
+            && !matches!(
+                op,
+                Op::ConfirmFile | Op::Cancel | Op::Quit | Op::Mode | Op::Settings | Op::About
+            )
+        {
+            return;
+        }
         if self.switching_blog
             && !matches!(
                 op,
@@ -879,6 +1070,7 @@ impl Workspace {
                     }
                 }
             }
+            Op::MoveFile(path, section) => self.move_file(&path, section, window, cx)?,
             Op::New => self.new_article(window, cx)?,
             Op::Draft(draft) => {
                 if let (Some(form), Some(blog)) = (&mut self.composer, &self.blog) {
@@ -895,12 +1087,16 @@ impl Workspace {
                 }
             }
             Op::Create => self.create(window, cx)?,
+            Op::Rename(path) => self.manage_file(path, true, window, cx)?,
+            Op::Delete(path) => self.manage_file(path, false, window, cx)?,
+            Op::ConfirmFile => self.confirm_file(window, cx)?,
             Op::Back | Op::Cancel => {
                 if self.switching_blog {
                     self.show_blog(window);
                 }
                 self.close_preview();
                 self.composer = None;
+                self.file_dialog = None;
                 self.push_plan = None;
                 self.focus_editor(window, cx);
             }
@@ -940,7 +1136,7 @@ impl Workspace {
                     doc.entry.classify(choice);
                     self.section = doc.entry.section;
                     self.search.update(cx, |s, cx| s.set_value("", window, cx));
-                    self.scroll.set_offset(point(px(0.), px(0.)));
+                    self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
                 }
             }
             Op::Method(mode) => {
@@ -988,6 +1184,75 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+fn markdown_list_edit(
+    text: &str,
+    range: std::ops::Range<usize>,
+) -> Option<(std::ops::Range<usize>, String)> {
+    if !range.is_empty() {
+        return None;
+    }
+    let before = text.get(..range.start)?;
+    let line_start = before.rfind('\n').map_or(0, |offset| offset + 1);
+    let line = text[line_start..]
+        .split('\n')
+        .next()?
+        .trim_end_matches('\r');
+    let item = line.trim_start_matches([' ', '\t']);
+    if !matches!(item.as_bytes().first(), Some(b'-' | b'*')) {
+        return None;
+    }
+    let mut body = item[1..].trim_start_matches([' ', '\t']);
+    if body.len() == item.len() - 1 {
+        return None;
+    }
+    let marker_offset = line_start + line.len() - item.len();
+    let mut prefix_end = marker_offset + 2;
+    let mut prefix = line[..line.len() - body.len()].to_string();
+    if body
+        .get(..3)
+        .is_some_and(|marker| matches!(marker, "[ ]" | "[x]" | "[X]"))
+        && body[3..]
+            .chars()
+            .next()
+            .is_none_or(|ch| matches!(ch, ' ' | '\t'))
+    {
+        prefix_end = line_start + line.len() - body.len() + 3;
+        body = body[3..].trim_start_matches([' ', '\t']);
+        prefix.push_str("[ ] ");
+    }
+    if range.start < prefix_end
+        || (!body.trim().is_empty() && range.start < line_start + line.len() - body.len())
+    {
+        return None;
+    }
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.frontmatter = true;
+    let mut source = std::borrow::Cow::Borrowed(text);
+    if body.trim().is_empty() {
+        source.to_mut().insert(line_start + line.len(), 'x');
+    }
+    let tree = markdown::to_mdast(&source, &options).ok()?;
+    let mut nodes = vec![&tree];
+    while let Some(node) = nodes.pop() {
+        if matches!(node, markdown::mdast::Node::ListItem(_))
+            && node
+                .position()
+                .is_some_and(|position| position.start.offset == marker_offset)
+        {
+            return Some(if body.trim().is_empty() {
+                (line_start..line_start + line.len(), String::new())
+            } else {
+                let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                (range, format!("{newline}{prefix}"))
+            });
+        }
+        if let Some(children) = node.children() {
+            nodes.extend(children);
+        }
+    }
+    None
 }
 
 fn check_json(editor: &Entity<EditorState>, text: &str, cx: &mut App) {

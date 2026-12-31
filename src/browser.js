@@ -21,10 +21,15 @@
     send('ready');
   }
 
+  const isExternal = target => target.origin !== location.origin &&
+    (target.protocol === 'http:' || target.protocol === 'https:');
+
   const navigate = (url) => {
     try {
       const target = new URL(url, location.href);
-      if (target.origin === location.origin || target.protocol === 'http:' || target.protocol === 'https:') {
+      if (isExternal(target)) {
+        send(target.href);
+      } else if (target.origin === location.origin) {
         location.assign(target.href);
       }
     } catch (_) {}
@@ -37,7 +42,17 @@
 
   const follow = (event) => {
     const link = event.target.closest?.("a[href]");
-    if (!link || link.hasAttribute("download")) return;
+    if (!link) return;
+    try {
+      const url = new URL(link.href, location.href);
+      if (isExternal(url)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        send(url.href);
+        return;
+      }
+    } catch (_) { return; }
+    if (link.hasAttribute("download")) return;
     const target = link.target || document.querySelector("base[target]")?.target;
     if ((target && target !== "_self") || event.ctrlKey || event.metaKey ||
         event.shiftKey || event.type === "auxclick") {

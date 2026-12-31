@@ -6,6 +6,7 @@ use gpui_kit::{
         Icon,
         checkbox::Checkbox,
         input::{Editor, GutterStyle, Input},
+        menu::{ContextMenuExt, PopupMenuItem},
         tooltip::Tooltip,
     },
 };
@@ -654,6 +655,71 @@ fn section_icon(section: Section) -> I {
     }
 }
 
+#[derive(Clone)]
+struct DraggedFile {
+    entry: Entry,
+    width: Pixels,
+}
+
+impl Render for DraggedFile {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Colors::new(cx);
+        row()
+            .debug_selector(|| "dragged-file".into())
+            .w(self.width)
+            .h(px(60.))
+            .px(px(12.))
+            .gap(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.accent)
+            .bg(p.selected)
+            .text_color(p.accent)
+            .text_size(px(13.))
+            .shadow_md()
+            .child(icon(section_icon(self.entry.section), 16.))
+            .opacity(0.95)
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(14.))
+                            .child(self.entry.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .child(file_detail(&self.entry)),
+                    ),
+            )
+    }
+}
+
+fn file_drop_target(
+    item: Stateful<Div>,
+    section: Section,
+    p: Colors,
+    cx: &Context<Workspace>,
+) -> Stateful<Div> {
+    item.can_drop(move |value, _, _| {
+        value
+            .downcast_ref::<DraggedFile>()
+            .is_some_and(|drag| drag.entry.can_move_to(section))
+    })
+    .drag_over::<DraggedFile>(move |style, _, _, _| {
+        style.bg(p.selected).text_color(p.accent).shadow_sm()
+    })
+    .on_drop(cx.listener(move |this, drag: &DraggedFile, window, cx| {
+        this.act(Op::MoveFile(drag.entry.path.clone(), section), window, cx);
+    }))
+}
+
 impl Workspace {
     fn welcome(&self, window: &Window, p: Colors, cx: &Context<Self>) -> Div {
         let width = f32::from(window.viewport_size().width);
@@ -799,8 +865,8 @@ impl Workspace {
             .when(compact, |s| s.flex_row().flex_wrap().justify_between())
             .children(Section::ALL.into_iter().enumerate().map(|(i, section)| {
                 let active = section == self.section && self.post_category.is_none() && !searching;
-                if compact {
-                    return clickable(("section", i), Op::Section(section), cx)
+                let target = if compact {
+                    clickable(("section", i), Op::Section(section), cx)
                         .w(relative(0.32))
                         .h(px(48.))
                         .flex_col()
@@ -810,16 +876,22 @@ impl Workspace {
                         .when(active, |s| s.bg(p.selected).text_color(p.accent))
                         .when(!active, |s| s.hover(move |s| s.bg(p.hover)))
                         .child(icon(section_icon(section), 16.))
-                        .child(section.name());
-                }
-                item(
-                    ("section", i),
-                    Op::Section(section),
-                    section_icon(section),
-                    section_label(section),
-                    blog.files.iter().filter(|f| f.section == section).count(),
-                    active,
-                )
+                        .child(section.name())
+                } else {
+                    item(
+                        ("section", i),
+                        Op::Section(section),
+                        section_icon(section),
+                        section_label(section),
+                        blog.files.iter().filter(|f| f.section == section).count(),
+                        active,
+                    )
+                };
+                target
+                    .debug_selector(move || format!("section-{}", section.name()))
+                    .when(self.can_move_files(), |s| {
+                        file_drop_target(s, section, p, cx)
+                    })
             }))
             .when(!categories.is_empty(), |s| {
                 s.child(
@@ -970,7 +1042,9 @@ impl Workspace {
             .iter()
             .enumerate()
             .filter(|(_, f)| f.matches(self.section, self.post_category.as_ref(), &query))
+            .map(|(i, _)| i)
             .collect();
+        let count = matches.len();
         let title = if let Some(category) = &self.post_category {
             category.label()
         } else if !query.is_empty() {
@@ -979,14 +1053,10 @@ impl Workspace {
             section_label(self.section)
         };
         let list = col()
-            .id("documents")
             .flex_1()
             .min_h_0()
-            .track_scroll(&self.scroll)
-            .overflow_y_scroll()
             .px(px(10.))
-            .gap(px(3.))
-            .when(matches.is_empty(), |s| {
+            .when(count == 0, |s| {
                 s.child(
                     col()
                         .items_center()
@@ -1001,47 +1071,22 @@ impl Workspace {
                         }),
                 )
             })
-            .children(matches.iter().map(|(i, f)| {
-                let active = self
-                    .doc
-                    .as_ref()
-                    .is_some_and(|doc| doc.entry.path == f.path);
-                let label = f.label.clone();
-                clickable(("file", *i), Op::File(*i), cx)
-                    .w_full()
-                    .h(px(60.))
-                    .px(px(12.))
-                    .gap(px(8.))
-                    .overflow_hidden()
-                    .when(active, |s| s.bg(p.selected).text_color(p.accent))
-                    .when(!active, |s| s.hover(move |s| s.bg(p.hover)))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(px(14.))
-                                    .child(f.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(if active { p.accent } else { p.faint })
-                                    .child(file_detail(f)),
-                            ),
-                    )
-                    .when(f.readonly, |s| {
-                        s.child(icon(I::LockKeyhole, 13.).text_color(p.faint))
-                    })
-                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-            }));
+            .child(
+                uniform_list(
+                    "documents",
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        let Some(blog) = &this.blog else {
+                            return Vec::new();
+                        };
+                        range
+                            .map(|row_index| this.file_row(blog, matches[row_index], p, cx))
+                            .collect()
+                    }),
+                )
+                .track_scroll(&self.scroll)
+                .size_full(),
+            );
         col()
             .flex_1()
             .min_w_0()
@@ -1069,7 +1114,7 @@ impl Workspace {
                                 .ml(px(8.))
                                 .text_size(px(12.))
                                 .text_color(p.faint)
-                                .child(matches.len().to_string()),
+                                .child(count.to_string()),
                         )
                     })
                     .child(space())
@@ -1112,6 +1157,99 @@ impl Workspace {
                     .child(list)
                     .vertical_scrollbar(&self.scroll),
             )
+    }
+
+    fn file_row(&self, blog: &Blog, i: usize, p: Colors, cx: &Context<Self>) -> Div {
+        let f = &blog.files[i];
+        let active = self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| doc.entry.path == f.path);
+        let label = f.label.clone();
+        let path = f.path.clone();
+        let workspace = cx.entity().downgrade();
+        let manageable = !f.readonly && f.path != blog.config && self.busy.is_none();
+        let item = clickable(("file", i), Op::File(i), cx)
+            .debug_selector(|| format!("file-{}", f.label))
+            .w_full()
+            .h(px(60.))
+            .px(px(12.))
+            .gap(px(8.))
+            .overflow_hidden()
+            .when(active, |s| s.bg(p.selected).text_color(p.accent))
+            .when(!active, |s| s.hover(move |s| s.bg(p.hover)))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(14.))
+                            .child(f.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(if active { p.accent } else { p.faint })
+                            .child(file_detail(f)),
+                    ),
+            )
+            .when(f.readonly, |s| {
+                s.child(icon(I::LockKeyhole, 13.).text_color(p.faint))
+            })
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .when(
+                self.can_move_files()
+                    && Section::ALL
+                        .into_iter()
+                        .any(|section| f.can_move_to(section)),
+                |s| {
+                    let scroll = self.scroll.0.borrow().base_handle.clone();
+                    s.cursor_move().on_drag(
+                        DraggedFile {
+                            entry: f.clone(),
+                            width: scroll.bounds().size.width,
+                        },
+                        move |drag, _, _, cx| {
+                            cx.new(|_| DraggedFile {
+                                width: scroll.bounds().size.width,
+                                ..drag.clone()
+                            })
+                        },
+                    )
+                },
+            )
+            .context_menu(move |menu, _, _| {
+                if !manageable {
+                    return menu;
+                }
+                [
+                    ("重命名", I::PencilLine, Op::Rename(path.clone())),
+                    ("删除文件", I::Trash, Op::Delete(path.clone())),
+                ]
+                .into_iter()
+                .fold(menu.min_w(px(154.)), |menu, (label, glyph, op)| {
+                    let workspace = workspace.clone();
+                    let deleting = matches!(op, Op::Delete(_));
+                    menu.item(
+                        PopupMenuItem::new(label)
+                            .icon(glyph)
+                            .when(deleting, |item| item.danger())
+                            .on_click(move |_, window, cx| {
+                                let _ = workspace
+                                    .update(cx, |this, cx| this.act(op.clone(), window, cx));
+                            }),
+                    )
+                })
+            })
+            .occlude(true);
+        div().w_full().h(px(63.)).pb(px(3.)).child(item)
     }
 
     fn header(&self, window: &Window, width: f32, p: Colors, cx: &Context<Self>) -> Div {
@@ -1349,7 +1487,6 @@ impl Workspace {
                 ));
         }
         if md {
-            let tick = "\u{60}";
             let items = [
                 ("二级标题", I::Heading2, "## ", ""),
                 ("粗体", I::Bold, "**", "**"),
@@ -1360,7 +1497,7 @@ impl Workspace {
                 ("有序列表", I::ListOrdered, "1. ", ""),
                 ("链接", I::Link2, "[", "](https://)"),
                 ("图片", I::Image, "![", "](/images/)"),
-                ("行内代码", I::Code, tick, tick),
+                ("代码块", I::Code, "```\n", "\n```"),
             ];
             for (i, (tip, glyph, l, r)) in items.into_iter().enumerate() {
                 if width < 480. && (i == 3 || i == 6 || i == 8) {
@@ -1471,7 +1608,12 @@ impl Workspace {
         let editor = Editor::new(&self.editor)
             .appearance(false)
             .bordered(false)
-            .readonly(doc.entry.readonly || self.busy.is_some() || self.push_plan.is_some())
+            .readonly(
+                doc.entry.readonly
+                    || self.busy.is_some()
+                    || self.push_plan.is_some()
+                    || self.file_dialog.is_some(),
+            )
             .gutter_style(
                 GutterStyle::default()
                     .with_gap(px(17.))
@@ -1561,6 +1703,7 @@ impl Workspace {
                 .pb(px(4.))
                 .px(px(pad))
                 .overflow_hidden()
+                .capture_action(cx.listener(Self::continue_markdown_list))
                 .child(editor),
         )
         .child(footer)
@@ -1658,6 +1801,55 @@ impl Workspace {
         };
         let confirm = button(label, I::GitBranch, Op::Push, true, p, cx)
             .when(!plan.can_push(), |s| s.opacity(0.45).cursor_default());
+        dialog_actions(body, confirm, p, cx)
+    }
+
+    fn file_dialog(
+        &self,
+        form: &FileDialog,
+        window: &Window,
+        p: Colors,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (title, entry) = match form {
+            FileDialog::Rename { entry, .. } => ("重命名文件", entry),
+            FileDialog::Delete(entry) => ("删除文件", entry),
+        };
+        let mut body = dialog(title, 430., window, p, cx).child(
+            div()
+                .text_size(px(12.))
+                .text_color(p.muted)
+                .overflow_hidden()
+                .child(entry.label.clone()),
+        );
+        let confirm = match form {
+            FileDialog::Rename { name, .. } => {
+                body = body.child(
+                    row()
+                        .border_1()
+                        .border_color(p.line)
+                        .rounded(px(8.))
+                        .h(px(41.))
+                        .child(Input::new(name).appearance(false).text_size(px(14.))),
+                );
+                button("重命名", I::PencilLine, Op::ConfirmFile, true, p, cx)
+            }
+            FileDialog::Delete(_) => {
+                body = body.child("确定删除此文件？此操作无法撤销。");
+                clickable("删除", Op::ConfirmFile, cx)
+                    .gap(px(7.))
+                    .h(px(33.))
+                    .px(px(12.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(gpui::white())
+                    .bg(cx.theme().danger)
+                    .hover(|s| s.bg(rgb(0xb42318)))
+                    .active(|s| s.bg(rgb(0x912018)))
+                    .child(icon(I::Trash, 15.))
+                    .child("删除")
+            }
+        };
         dialog_actions(body, confirm, p, cx)
     }
 
@@ -1908,6 +2100,9 @@ impl Workspace {
         }
         if let Some(form) = &self.composer {
             root = root.child(self.composer(form, blog, window, p, cx));
+        }
+        if let Some(form) = &self.file_dialog {
+            root = root.child(self.file_dialog(form, window, p, cx));
         }
         if let Some(plan) = &self.push_plan {
             root = root.child(self.push_dialog(plan, window, p, cx));
