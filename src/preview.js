@@ -124,6 +124,14 @@ function (input) {
       else addRoute(entry.path, entry.layout || 'page', entry.data);
     }
   }
+  for (const entry of doubanRoutes(config, input.douban, path => routes.has(path))) {
+    if (entry.layout) {
+      const layout = entry.layout.find(name => templates[viewName(name)]) || entry.layout[0];
+      addRoute(entry.path, layout, entry.data);
+    } else if (!routes.has(entry.path)) {
+      routes.set(entry.path, { raw: entry.data, type: 'text/javascript; charset=utf-8' });
+    }
+  }
   function viewName(name, from = '') {
     const components = (String(name).startsWith('.') ? from.split('/').slice(0, -1).join('/') + '/' + name : name).split('/');
     const path = [];
@@ -180,7 +188,7 @@ function (input) {
   function render(route) {
     const entry = routes.get(routeKey(route)) || routes.get(routeKey(route.replace(/\/?$/, '/'))) || routes.get(route + '.html');
     if (!entry) return null;
-    if (entry.raw != null) return [entry.raw, route.endsWith('.json') ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8'];
+    if (entry.raw != null) return [entry.raw, entry.type || (route.endsWith('.json') ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8')];
     const page = entry.document;
     const locals = {
       site, page, config, theme, cache: false,

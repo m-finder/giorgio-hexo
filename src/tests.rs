@@ -143,6 +143,125 @@ fn preview_serves_themed_pages_and_only_public_assets() {
 }
 
 #[test]
+fn preview_renders_published_douban_lists_with_the_current_theme() {
+    let (dir, _remote) = git_fixture();
+    let root = dir.path();
+    fs::write(
+        root.join("_config.yml"),
+        concat!(
+            "theme: ink\nsource_dir: content\nroot: /blog/\npublic_dir: dist\n",
+            "douban:\n  id: 42\n  item_per_page: 7\n  meta_max_line: 3\n",
+            "  book: {title: 本地书单, quote: 读书笔记}\n  movie: {}\n  game: {path: play/index.html}\n",
+        ),
+    )
+    .unwrap();
+    let template = root.join("themes/ink/layout/page.ejs");
+    fs::write(&template, "<h1><%= page.title %></h1><%- page.content %>").unwrap();
+    fs::write(
+        root.join("themes/ink/layout/layout.ejs"),
+        "<main class=\"<%= theme.color %>\"><%- body %></main>",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("js/douban")).unwrap();
+    fs::write(root.join("js/douban/list.js"), "window.idouban = {}").unwrap();
+    for (path, kind) in [("books", "book"), ("movies", "movie"), ("play", "game")] {
+        fs::create_dir(root.join(path)).unwrap();
+        fs::write(
+            root.join(path).join("index.html"),
+            format!(r#"<h1>旧模板</h1><script src="/blog/js/douban/list.js"></script><script src="/blog/js/douban/{kind}.js"></script>"#),
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("js/douban/{kind}.js")),
+            format!(
+                r#"idouban.init({{"type":"{kind}","douban_id":42,"data_list":["{kind}条目"]}});"#
+            ),
+        )
+        .unwrap();
+    }
+    git(root, &["add", "books", "movies", "play", "js"]);
+    git(root, &["commit", "-m", "Generate Douban pages"]);
+    git(
+        root,
+        &["update-ref", "refs/remotes/origin/gh-pages", "HEAD"],
+    );
+    let blog = Blog::open(root).unwrap();
+    let post = blog.source.join("_posts/one.md");
+    let preview = runtime::Preview::start(&blog, &post).unwrap();
+    for (path, kind, title) in [
+        ("blog/books/?p=1", "book", "本地书单"),
+        ("blog/movies/index.html", "movie", "电影"),
+        ("blog/play", "game", "游戏"),
+    ] {
+        let response = preview_request(&preview, path);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("Content-Type: text/html"));
+        assert!(response.contains(&format!(r#"<main class="blue"><h1>{title}</h1>"#)));
+        assert!(!response.contains("旧模板"));
+        let script = format!("blog/js/douban/preview-{kind}.js");
+        assert!(response.contains(&format!(r#"src="/{script}""#)));
+        let init = preview_request(&preview, &script);
+        assert!(init.contains("javascript") && init.contains(&format!("{kind}条目")));
+        assert!(init.contains(r#""page_size":7"#) && init.contains(r#""max_line":3"#));
+        if kind == "book" {
+            assert!(init.contains("读书笔记"));
+        }
+    }
+    let script = preview_request(&preview, "blog/js/douban/list.js");
+    assert!(script.contains("javascript") && script.ends_with("window.idouban = {}"));
+    for path in [
+        "blog/other/",
+        "blog/games/",
+        "books/",
+        "blog/js/douban/book.js",
+    ] {
+        assert!(preview_request(&preview, path).starts_with("HTTP/1.1 404"));
+    }
+    drop(preview);
+    fs::write(template, "<article><%- page.content %></article>").unwrap();
+    fs::create_dir_all(root.join("dist/js/douban")).unwrap();
+    fs::write(
+        root.join("dist/js/douban/book.js"),
+        r#"idouban.init({"type":"book","douban_id":99,"data_list":["其他账号"]})"#,
+    )
+    .unwrap();
+    let preview = runtime::Preview::start(&blog, &post).unwrap();
+    assert!(preview_request(&preview, "blog/books/").contains(r#"<article><div id="idouban">"#));
+    let script = preview_request(&preview, "blog/js/douban/preview-book.js");
+    assert!(script.contains(r#""douban_id":42"#) && !script.contains("data_list"));
+}
+
+#[test]
+fn preview_keeps_uncached_douban_pages_inside_the_app() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(
+        root.join("_config.yml"),
+        concat!(
+            "theme: ink\nsource_dir: content\nurl: https://example.org/blog/\n",
+            "douban:\n  id: 42\n  customize_layout: shelf\n  book: {}\n  movie: {path: screen/index.html}\n  game: false\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("themes/ink/layout/shelf.ejs"),
+        "<section><%= page.slug %><%- page.content %></section>",
+    )
+    .unwrap();
+    let blog = Blog::open(root).unwrap();
+    let preview = runtime::Preview::start(&blog, &blog.source.join("_posts/one.md")).unwrap();
+    for (page, slug) in [("books", "books"), ("screen", "movies")] {
+        let response = preview_request(&preview, &format!("blog/{page}/"));
+        assert!(response.contains("Content-Type: text/html"));
+        assert!(response.contains(&format!(r#"<section>{slug}<div id="idouban">"#)));
+        assert!(!response.contains("<iframe"));
+    }
+    let missing = preview_request(&preview, "blog/games/");
+    assert!(missing.starts_with("HTTP/1.1 404"));
+    assert!(missing.contains("Content-Type: text/plain"));
+}
+
+#[test]
 fn preview_includes_layout_only_source_pages() {
     let dir = fixture();
     let root = dir.path();
@@ -189,7 +308,7 @@ fn preview_uses_site_root_permalink_and_theme_helpers() {
     let preview = runtime::Preview::start(&blog, &blog.source.join("_posts/one.md")).unwrap();
     assert!(preview.url.ends_with("/blog/2026/one/"), "{}", preview.url);
     let html = preview_request(&preview, "");
-    assert!(html.contains("green:你好"));
+    assert!(html.contains("blue:你好"), "{html}");
     assert!(html.contains("/blog/2026/one/index.html"));
     assert!(html.contains("2026-01-02 02:30"));
     assert!(preview_request(&preview, "blog/links/").contains("<b>友链</b>"));
@@ -314,6 +433,33 @@ fn preview_renders_moments_from_theme_generated_page() {
 }
 
 #[test]
+fn preview_renders_footprints_from_theme_generated_page() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::create_dir(root.join("themes/ink/scripts")).unwrap();
+    fs::write(
+        root.join("content/_data/footprints.json"),
+        r#"{"entries":[{"date":"2025-08-31","province":"浙江","longitude":120.2,"latitude":30.3}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("themes/ink/scripts/footprints.js"),
+        "hexo.extend.generator.register('footprints', site => site.data.footprints && ({path: 'footprint/index.html', layout: 'footprints'}));",
+    )
+    .unwrap();
+    fs::write(
+        root.join("themes/ink/layout/footprints.ejs"),
+        "<% const point = site.data.footprints.entries[0]; %><%= point.longitude %>,<%= point.latitude %>",
+    )
+    .unwrap();
+    let blog = Blog::open(root).unwrap();
+    let preview =
+        runtime::Preview::start(&blog, &blog.source.join("_data/footprints.json")).unwrap();
+    assert!(preview.url.ends_with("/footprint/"));
+    assert!(preview_request(&preview, "").contains("120.2,30.3"));
+}
+
+#[test]
 fn saving_moments_preserves_data_metadata() {
     let dir = fixture();
     let path = dir.path().join("content/_data/shuoshuo.yml");
@@ -370,13 +516,34 @@ fn installed_hexo_previews_drafts_assets_and_deploys_without_changing_the_blog()
     for name in ["content", "scaffolds", "themes"] {
         fs::rename(dir.path().join(name), root.join(name)).unwrap();
     }
-    fs::write(root.join("_config.yml"), "title: 实际 Hexo\ntheme: ink\nsource_dir: content\nroot: /blog/\npermalink: :title/\npost_asset_folder: true\ndeploy:\n  type: smoke\n").unwrap();
+    fs::write(
+        root.join("_config.yml"),
+        concat!(
+            "title: 实际 Hexo\ntheme: ink\nsource_dir: content\nroot: /blog/\n",
+            "permalink: :title/\npost_asset_folder: true\ndeploy:\n  type: smoke\n",
+            "douban:\n  id: 42\n  builtin: true\n  book: {}\n  movie: {title: 电影清单}\n  game: {}\n",
+            "theme_config:\n  nav: {color: green, title: 首页, items: [站点]}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("themes/ink/_config.yml"),
+        "nav: {color: red, icon: home, items: [默认]}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("_config.ink.yml"),
+        "nav: {color: blue, items: [文章]}",
+    )
+    .unwrap();
     fs::write(root.join("package.json"), r#"{"name":"hexo-regression","version":"1.0.0","private":true,"hexo":{"version":"7.3.0"},"dependencies":{"hexo":"7.3.0","hexo-renderer-ejs":"2.0.0","hexo-renderer-marked":"6.3.0"}}"#).unwrap();
-    fs::create_dir_all(root.join("scripts")).unwrap();
-    fs::write(root.join("scripts/deploy.js"), "hexo.extend.deployer.register('smoke', function () { if (!this.route.list().some(path => path.endsWith('index.html'))) throw Error('没有生成页面'); });").unwrap();
     fs::write(
         root.join("themes/ink/layout/post.ejs"),
-        "<!doctype html><h1><%= page.title %></h1><%- page.content %>",
+        concat!(
+            "<!doctype html><h1><%= page.title %></h1>",
+            "<nav><%= theme.nav.color %> · <%= theme.nav.title %> · <%= theme.nav.icon %> · ",
+            "<%= theme.nav.items.join(',') %></nav><%- page.content %>",
+        ),
     )
     .unwrap();
     fs::write(
@@ -384,7 +551,47 @@ fn installed_hexo_previews_drafts_assets_and_deploys_without_changing_the_blog()
         "<!doctype html><h1><%= page.title %></h1><%- page.content %>",
     )
     .unwrap();
+    fs::create_dir_all(root.join("content/books")).unwrap();
+    fs::write(
+        root.join("content/books/index.md"),
+        "---\ntitle: 本地书单\n---\n正文",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("themes/ink/scripts")).unwrap();
+    fs::write(
+        root.join("themes/ink/scripts/games.js"),
+        "hexo.extend.generator.register('games', () => ({path:'games/index.html', layout:'page', data:{title:'插件游戏单', content:'列表'}}))",
+    )
+    .unwrap();
     let blog = Blog::open(&root).unwrap();
+    let nav = "<nav>blue · 首页 · home · 文章</nav>";
+    let check_douban = |preview: &runtime::Preview| {
+        assert!(preview_request(preview, "blog/books/").contains("本地书单"));
+        assert!(preview_request(preview, "blog/games/").contains("<h1>插件游戏单</h1>列表"));
+        let movie = preview_request(preview, "blog/movies/");
+        assert!(movie.contains("Content-Type: text/html"), "{movie}");
+        assert!(
+            movie.contains(r#"<h1>电影清单</h1><div id="idouban">"#),
+            "{movie}"
+        );
+        let script = preview_request(preview, "blog/js/douban/preview-movie.js");
+        assert!(script.contains("javascript") && script.contains(r#""douban_id":42"#));
+    };
+    let local = runtime::Preview::start(&blog, &blog.source.join("_posts/one.md")).unwrap();
+    assert!(preview_request(&local, "").contains(nav));
+    check_douban(&local);
+    drop(local);
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(
+        root.join("scripts/deploy.js"),
+        concat!(
+            "hexo.extend.deployer.register('smoke', function () {",
+            "if (!this.route.list().some(path => path.endsWith('index.html'))) throw Error('没有生成页面');",
+            "if (this.theme.config.nav.color !== 'green') throw Error('部署配置优先级错误');",
+            "});",
+        ),
+    )
+    .unwrap();
     runtime::install(&blog).unwrap();
     assert!(!runtime::needs_install(&blog));
     let draft = blog.create("草稿预览", "你好 世界", "", true).unwrap();
@@ -408,6 +615,8 @@ fn installed_hexo_previews_drafts_assets_and_deploys_without_changing_the_blog()
     assert!(session.url.contains("/blog/"), "{}", session.url);
     let html = preview_request(&session, "");
     assert!(html.starts_with("HTTP/1.1 200"), "{html}");
+    assert!(html.contains(nav), "{html}");
+    check_douban(&session);
     assert!(
         html.contains("草稿预览") && html.contains("<strong>真实渲染</strong>"),
         "{html}"
@@ -714,6 +923,10 @@ fn only_gallery_details_count_as_albums_when_pages_exist() {
         .map(|f| (f.title.as_str(), f.previewable()))
         .collect::<Vec<_>>();
     assert_eq!(albums, [("随手拍", true), ("花花世界", true)]);
+    assert!(
+        blog.visible_sections()
+            .any(|item| item == (Section::Albums, 2))
+    );
     let file = |name: &str| blog.files.iter().find(|f| f.label.ends_with(name)).unwrap();
     assert_eq!(file("gallery/index.md").section, Section::Pages);
     assert_eq!(file("gallery.yml").section, Section::Config);
@@ -768,14 +981,14 @@ fn recognises_footprint_data_and_pages() {
         .files
         .iter()
         .filter(|f| f.section == Section::Footprints)
-        .map(|f| (f.title.as_str(), f.previewable()))
+        .map(|f| (f.title.as_str(), f.previewable(), f.preview_route()))
         .collect::<Vec<_>>();
     assert_eq!(
         footprints,
         [
-            ("足迹", true),
-            ("footprints.json", false),
-            ("trips.yml", false)
+            ("足迹", true, None),
+            ("footprints.json", true, Some("footprint/index.html")),
+            ("trips.yml", true, Some("footprint/index.html"))
         ]
     );
 }
@@ -849,9 +1062,11 @@ fn manual_classification_survives_reload_and_can_revert_without_touching_the_fil
     restored.apply_categories(&mut blog);
     assert_eq!(section(&blog, &path), Section::Moments);
     assert_eq!(section(&blog, &blog.config), Section::Config);
+    assert!(blog.visible_sections().any(|(s, _)| s == Section::Moments));
     restored.categories.remove(&path);
     restored.apply_categories(&mut blog);
     assert_eq!(section(&blog, &path), Section::Config);
+    assert!(!blog.visible_sections().any(|(s, _)| s == Section::Moments));
     assert_eq!(fs::read_to_string(path).unwrap(), "{}");
 }
 
@@ -1597,6 +1812,96 @@ fn empty_sections_clear_the_open_document(cx: &mut gpui::TestAppContext) {
                     "{section:?} kept the previous document"
                 );
             }
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn navigation_tracks_optional_sections_on_save(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext, VisualTestContext, px, size};
+
+    cx.update(gpui_kit::init);
+    for (width, height) in [(1440., 800.), (390., 600.)] {
+        let dir = fixture();
+        let blog = Blog::open(dir.path()).unwrap();
+        let path = blog.source.join("_data/site.json");
+        let mut workspace = None;
+        let window = cx.open_window(size(px(width), px(height)), |window, cx| {
+            let view =
+                cx.new(|cx| crate::Workspace::new(crate::Preferences::default(), window, cx));
+            view.update(cx, |this, cx| {
+                this.apply_blog(blog, Some(&path), window, cx).unwrap();
+            });
+            workspace = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        for (content, visible) in [
+            ("{}", None),
+            (
+                r#"{"friends":[{"name":"小王","url":"https://example.org"}]}"#,
+                Some("section-友链"),
+            ),
+            (
+                r#"[{"date":"2026-08-09","text":"早安"}]"#,
+                Some("section-说说"),
+            ),
+            (
+                r#"{"albums":[{"name":"随拍","path":"/photos/"}]}"#,
+                Some("section-相册"),
+            ),
+            (
+                r#"[{"date":"2026-08-09","city":"杭州"}]"#,
+                Some("section-足迹"),
+            ),
+            ("[", None),
+        ] {
+            visual.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.editor
+                        .update(cx, |e, cx| e.set_value(content, window, cx));
+                    this.doc.as_mut().unwrap().dirty = true;
+                    this.save(cx).unwrap();
+                });
+                window.draw(cx).clear(cx);
+            });
+            for selector in [
+                "section-相册",
+                "section-友链",
+                "section-说说",
+                "section-足迹",
+            ] {
+                assert_eq!(
+                    visual.debug_bounds(selector).is_some(),
+                    Some(selector) == visible,
+                    "{width} {selector} {content}"
+                );
+            }
+            assert!(visual.debug_bounds("section-草稿").is_some());
+        }
+    }
+}
+
+#[gpui::test]
+fn removing_the_last_optional_file_leaves_the_hidden_section(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("_config.yml"), "title: 测试").unwrap();
+    fs::create_dir_all(dir.path().join("source/footprints")).unwrap();
+    fs::write(dir.path().join("source/footprints/index.md"), "足迹").unwrap();
+    let blog = Blog::open(dir.path()).unwrap();
+    let path = blog.source.join("footprints/index.md");
+    cx.update(gpui_kit::init);
+    let workspace = cx
+        .add_window(|window, cx| crate::Workspace::new(crate::Preferences::default(), window, cx));
+    workspace
+        .update(cx, |this, window, cx| {
+            this.apply_blog(blog, Some(&path), window, cx).unwrap();
+            assert_eq!(this.section, Section::Footprints);
+            this.perform(crate::Op::Delete(path), window, cx).unwrap();
+            this.perform(crate::Op::ConfirmFile, window, cx).unwrap();
+            assert_eq!(this.section, Section::Posts);
+            assert!(this.doc.is_none());
         })
         .unwrap();
 }

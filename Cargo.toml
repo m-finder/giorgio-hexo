@@ -1,6 +1,6 @@
 [package]
 name = "giorgio-hexo"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 license = "MIT"
 
@@ -15,20 +15,25 @@ required-features = ["desktop-tests"]
 
 [dependencies]
 anyhow = "1"
+async-channel = "2"
 chrono = "0.4"
 chrono-tz = "0.10"
 gpui = "=0.3.0"
 gpui-kit = { version = "=1.2.0", features = ["tree-sitter-markdown", "tree-sitter-markdown-inline", "tree-sitter-yaml", "tree-sitter-html", "tree-sitter-css", "tree-sitter-javascript", "tree-sitter-ejs", "tree-sitter-php", "tree-sitter-bash", "tree-sitter-python", "tree-sitter-java", "tree-sitter-go", "tree-sitter-typescript"] }
 gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 iana-time-zone = "0.1"
 markdown = "1"
 mime_guess = "2"
 percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 rquickjs = "0.15"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
+sha2 = "0.11"
 similar = "2"
 tempfile = "3"
 tiny_http = "0.12"
@@ -38,6 +43,9 @@ wry = { version = "0.55", default-features = false, features = ["os-webview"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+self-replace = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["x11"] }

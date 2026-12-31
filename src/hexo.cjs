@@ -15,6 +15,33 @@ function mount(name, target = path.resolve(project, name)) {
   fs.symlinkSync(target, link, 'junction')
 }
 
+function themeFallback(config, overrides) {
+  const fallback = { ...config }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (!Object.hasOwn(fallback, key)) continue
+    if (value?.constructor === Object && fallback[key]?.constructor === Object) {
+      fallback[key] = themeFallback(fallback[key], value)
+    } else {
+      delete fallback[key]
+    }
+  }
+  return fallback
+}
+
+function prioritizeThemeConfig(hexo) {
+  const files = ['yml', 'yaml', 'json'].map(ext => path.join(base, `_config.${theme}.${ext}`))
+  const defaults = path.join(base, 'themes', theme, '_config.yml')
+  let overrides
+  hexo.extend.filter.register('after_render:json', (data, file) => {
+    if (!overrides && files.includes(file?.path) && data && typeof data === 'object') {
+      overrides = data
+      hexo.config.theme_config = themeFallback(hexo.config.theme_config, overrides)
+    }
+    if (overrides && file?.path === defaults) return themeFallback(data, overrides)
+    return data
+  })
+}
+
 async function run() {
   const pkg = local('./package.json')
   pkg.hexo ||= {}
@@ -35,6 +62,7 @@ async function run() {
   for (const dir of [source, 'scripts', 'node_modules', 'scaffolds']) mount(dir)
   mount(path.join('themes', theme), themePath)
   const hexo = new Hexo(base, { config, _: [deploy ? 'deploy' : 'generate'] })
+  if (!deploy) prioritizeThemeConfig(hexo)
   const errors = []
   const logError = hexo.log.error.bind(hexo.log)
   hexo.log.error = (...args) => {
@@ -74,6 +102,15 @@ async function run() {
     }
     hexo.locals.invalidate()
   }, 0)
+  const douban = path.join(base, 'douban.json')
+  if (fs.existsSync(douban)) {
+    const cache = JSON.parse(fs.readFileSync(douban, 'utf8'))
+    hexo.extend.generator.register('giorgio-preview-douban', locals => {
+      const existing = new Set(locals.pages.toArray().map(page => hexo.route.format(page.path)))
+      return doubanRoutes(hexo.config, cache, (path, slug) =>
+        existing.has(path) || (hexo.config.douban.builtin && hexo.extend.generator.get(slug)))
+    })
+  }
   await hexo.load()
   const doc = ['Post', 'Page'].map(type => hexo.model(type).findOne({source: article})).find(Boolean)
   const selected = previewRoute || doc?.path
@@ -97,7 +134,7 @@ async function run() {
       const url = decodeURIComponent(new URL(req.url, origin).pathname)
       const key = hexo.route.format(url.startsWith(root) ? url.slice(root.length) : url)
       const match = [key, key + '/index.html', key + '.html'].find(item => routes.has(item))
-      if (!match) return res.writeHead(404).end()
+      if (!match) return res.writeHead(404, {'Content-Type': 'text/plain; charset=utf-8'}).end('404 Not Found')
       const type = mime?.contentType(path.extname(match)) || types[match.split('.').pop()] || 'application/octet-stream'
       res.setHeader('Content-Type', type)
       res.setHeader('Cache-Control', 'no-store')

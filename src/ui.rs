@@ -179,7 +179,7 @@ pub(super) fn open_settings(window: &mut Window, cx: &mut Context<Workspace>) {
     let parent = window.window_handle();
     let workspace = cx.entity();
     let display_id = window.display(cx).map(|d| d.id());
-    let bounds = Bounds::centered(display_id, size(px(400.), px(190.)), cx);
+    let bounds = Bounds::centered(display_id, size(px(400.), px(270.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
@@ -195,6 +195,7 @@ pub(super) fn open_settings(window: &mut Window, cx: &mut Context<Workspace>) {
         cx.new(|cx| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
+            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
             SettingsWindow {
                 focus,
                 parent,
@@ -203,6 +204,104 @@ pub(super) fn open_settings(window: &mut Window, cx: &mut Context<Workspace>) {
         })
     })
     .detach_and_log_err(cx);
+}
+
+impl SettingsWindow {
+    fn updates(&self, window: &Window, p: Colors, cx: &App) -> Div {
+        use gpui_kit::component::{
+            Disableable,
+            button::{Button, ButtonVariants},
+        };
+        use update::State;
+
+        let workspace = self.workspace.read(cx);
+        let state = &workspace.update;
+        let release = workspace.prefs.available_update.as_ref();
+        let (status, color) = match state {
+            State::Idle => match release {
+                Some(release) => (format!("发现新版本 {}", release.version()), p.accent),
+                None => ("今日已检查".into(), p.muted),
+            },
+            State::Checking => ("正在检查更新…".into(), p.muted),
+            State::Current => ("已是最新版本".into(), p.muted),
+            State::Downloading(percent) => (format!("正在下载 {percent}%"), p.accent),
+            State::Installing => ("正在安装…".into(), p.accent),
+            State::Installed(_) => ("重启后生效".into(), p.accent),
+            State::Manual(_, _) => ("已下载，请手动安装".into(), p.accent),
+            State::Failed(error) => (error.clone(), cx.theme().danger),
+        };
+        let mut controls = row().gap(px(6.)).flex_shrink_0();
+        if state.can_check() || matches!(state, State::Checking) {
+            controls = controls.child(
+                Button::new("check-update")
+                    .debug_selector(|| "check-update".into())
+                    .label("检查更新")
+                    .when(release.is_some(), |b| b.ghost())
+                    .loading(matches!(state, State::Checking))
+                    .on_click(window.listener_for(&self.workspace, |this, _, _, cx| {
+                        this.check_updates(true, cx);
+                    })),
+            );
+        }
+        let action = Button::new("apply-update").primary();
+        controls = match state {
+            State::Installed(_) => controls.child(
+                action
+                    .label("重启应用")
+                    .disabled(workspace.busy.is_some())
+                    .on_click(window.listener_for(&self.workspace, |this, _, window, cx| {
+                        this.restart_updated(window, cx);
+                    })),
+            ),
+            State::Manual(path, reason) => {
+                let path = path.clone();
+                controls.child(
+                    action
+                        .label("显示安装包")
+                        .tooltip(reason.clone())
+                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                )
+            }
+            State::Downloading(_) | State::Installing => {
+                controls.child(action.label("更新中").loading(true))
+            }
+            State::Idle | State::Failed(_) if release.is_some() => controls.child(
+                action
+                    .debug_selector(|| "install-update".into())
+                    .label("下载并安装")
+                    .on_click(window.listener_for(&self.workspace, |this, _, _, cx| {
+                        this.install_update(cx);
+                    })),
+            ),
+            _ => controls,
+        };
+        row()
+            .mt(px(18.))
+            .pt(px(16.))
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(p.line)
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .text_size(px(13.))
+                    .child(format!("当前版本 {}", update::VERSION))
+                    .child(
+                        div()
+                            .id("update-status")
+                            .text_size(px(12.))
+                            .text_color(color)
+                            .truncate()
+                            .child(status.clone())
+                            .when(matches!(state, State::Failed(_)), |s| {
+                                s.tooltip(move |w, cx| Tooltip::new(status.clone()).build(w, cx))
+                            }),
+                    ),
+            )
+            .child(controls)
+    }
 }
 
 impl Render for SettingsWindow {
@@ -275,6 +374,7 @@ impl Render for SettingsWindow {
                     .child("应用图标"),
             )
             .child(row().gap(px(8.)).children(choices))
+            .child(self.updates(window, p, cx))
     }
 }
 
@@ -721,6 +821,22 @@ fn file_drop_target(
 }
 
 impl Workspace {
+    fn settings_button(&self, p: Colors, cx: &Context<Self>) -> Stateful<Div> {
+        tool("设置", I::Settings, Op::Settings, p, cx)
+            .relative()
+            .when(self.prefs.available_update.is_some(), |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .top(px(3.))
+                        .right(px(3.))
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(p.blue),
+                )
+            })
+    }
+
     fn welcome(&self, window: &Window, p: Colors, cx: &Context<Self>) -> Div {
         let width = f32::from(window.viewport_size().width);
         let recent = &self.prefs.recent;
@@ -739,7 +855,7 @@ impl Workspace {
                     })
                     .child(space())
                     .child(tool("关于", I::Info, Op::About, p, cx))
-                    .child(tool("设置", I::Settings, Op::Settings, p, cx))
+                    .child(self.settings_button(p, cx))
                     .child(mode(p, cx)),
             )
             .child(
@@ -863,7 +979,8 @@ impl Workspace {
             .mt(px(10.))
             .gap(px(1.))
             .when(compact, |s| s.flex_row().flex_wrap().justify_between())
-            .children(Section::ALL.into_iter().enumerate().map(|(i, section)| {
+            .children(blog.visible_sections().map(|(section, count)| {
+                let i = section as usize;
                 let active = section == self.section && self.post_category.is_none() && !searching;
                 let target = if compact {
                     clickable(("section", i), Op::Section(section), cx)
@@ -883,7 +1000,7 @@ impl Workspace {
                         Op::Section(section),
                         section_icon(section),
                         section_label(section),
-                        blog.files.iter().filter(|f| f.section == section).count(),
+                        count,
                         active,
                     )
                 };
@@ -896,8 +1013,7 @@ impl Workspace {
             .when(!categories.is_empty(), |s| {
                 s.child(
                     div()
-                        .when(compact, |s| s.flex_grow(1.))
-                        .flex_shrink_0()
+                        .when(compact, |s| s.flex_basis(relative(1.)))
                         .mx(px(8.))
                         .mt(px(12.))
                         .pt(px(10.))
@@ -1030,7 +1146,7 @@ impl Workspace {
                                 .tooltip(|w, cx| Tooltip::new("拉取").build(w, cx)),
                         )
                     })
-                    .child(tool("设置", I::Settings, Op::Settings, p, cx).w(px(27.)))
+                    .child(self.settings_button(p, cx).w(px(27.)))
                     .child(tool("关于", I::Info, Op::About, p, cx).w(px(27.))),
             )
     }

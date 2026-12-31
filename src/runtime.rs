@@ -84,7 +84,7 @@ fn run(cmd: &mut Command) -> Result<String> {
     Ok(stdout.trim().to_owned())
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String> {
     run(command(root, "git").arg("--literal-pathspecs").args(args))
 }
 
@@ -448,7 +448,11 @@ fn hexo(blog: &Blog, temp: &TempDir, article: Option<&Path>) -> Result<Command> 
     });
     let mut cmd = command(&blog.root, "node");
     cmd.arg("-e")
-        .arg(include_str!("hexo.cjs"))
+        .arg(concat!(
+            include_str!("douban.js"),
+            "\n",
+            include_str!("hexo.cjs")
+        ))
         .arg(settings.to_string());
     Ok(cmd)
 }
@@ -487,6 +491,14 @@ impl Preview {
             });
         }
         let temp = TempDir::new()?;
+        let config = crate::preview::read_config(&blog.config)?;
+        let douban = crate::preview::douban::cache(blog, &config);
+        if !douban.is_empty() {
+            fs::write(
+                temp.path().join("douban.json"),
+                serde_json::to_vec(&douban)?,
+            )?;
+        }
         let log = temp.path().join("preview.log");
         let ready = temp.path().join("ready");
         let out = fs::File::create(&log)?;

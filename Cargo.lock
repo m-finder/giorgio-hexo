@@ -2471,9 +2471,10 @@ dependencies = [
 
 [[package]]
 name = "giorgio-hexo"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
+ "async-channel",
  "chrono",
  "chrono-tz",
  "embed-resource",
@@ -2481,6 +2482,7 @@ dependencies = [
  "gpui-kit",
  "gpui_platform",
  "gtk",
+ "hex",
  "iana-time-zone",
  "image",
  "libc",
@@ -2489,10 +2491,14 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "percent-encoding",
+ "reqwest",
  "rquickjs",
+ "self-replace",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.11.3",
  "similar",
  "tempfile",
  "tiny_http",
@@ -6741,6 +6747,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -7160,6 +7167,17 @@ dependencies = [
  "rustc-hash 2.1.5",
  "servo_arc",
  "smallvec",
+]
+
+[[package]]
+name = "self-replace"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
+dependencies = [
+ "fastrand",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -52,6 +52,11 @@ impl Section {
         Self::Footprints,
         Self::Config,
     ];
+
+    pub fn is_optional(self) -> bool {
+        self != Self::Config && Self::DATA.contains(&self)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Posts => "文章",
@@ -146,12 +151,10 @@ impl Entry {
     }
 
     fn detect_data(&mut self, text: &str, has_album_pages: bool) {
-        if let Some(section) = data_section(text) {
-            self.detected = Some(match section {
-                Section::Albums if has_album_pages => Section::Config,
-                _ => section,
-            });
-        }
+        self.detected = Some(match data_section(text).unwrap_or(Section::Config) {
+            Section::Albums if has_album_pages => Section::Config,
+            section => section,
+        });
     }
 
     pub fn previewable(&self) -> bool {
@@ -171,6 +174,7 @@ impl Entry {
         match self.section {
             Section::Moments => Some("shuo/index.html"),
             Section::Links => Some("link/index.html"),
+            Section::Footprints if self.detected.is_some() => Some("footprint/index.html"),
             _ => None,
         }
     }
@@ -390,6 +394,17 @@ fn read_metadata(entry: &mut Entry) {
 }
 
 impl Blog {
+    pub fn visible_sections(&self) -> impl Iterator<Item = (Section, usize)> {
+        let mut counts = [0; Section::ALL.len()];
+        for file in &self.files {
+            counts[file.section as usize] += 1;
+        }
+        Section::ALL.into_iter().filter_map(move |section| {
+            let count = counts[section as usize];
+            (count > 0 || !section.is_optional()).then_some((section, count))
+        })
+    }
+
     pub fn post_categories(&self) -> BTreeMap<&PostCategory, usize> {
         let mut counts = BTreeMap::new();
         for category in self.files.iter().flat_map(|file| &file.post_categories) {

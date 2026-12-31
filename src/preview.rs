@@ -15,6 +15,9 @@ use std::{
 };
 use tiny_http::{Header, Method, Response, ResponseBox, Server};
 
+#[path = "preview/douban.rs"]
+pub(crate) mod douban;
+
 const URL_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -140,15 +143,20 @@ fn serve(
     {
         return Ok(Response::empty(403).boxed());
     }
+    let not_found = || {
+        Ok(Response::from_string("404 Not Found")
+            .with_status_code(404)
+            .boxed())
+    };
     let url = request.url().split('?').next().unwrap_or("");
     let Ok(url) = percent_decode_str(url).decode_utf8() else {
-        return Ok(Response::empty(404).boxed());
+        return not_found();
     };
     let Some(route) = url.strip_prefix(root) else {
-        return Ok(Response::empty(404).boxed());
+        return not_found();
     };
     if !public_path(route) {
-        return Ok(Response::empty(404).boxed());
+        return not_found();
     }
     if let Some((data, content_type)) = engine.render(route)? {
         return Ok(Response::from_string(data)
@@ -192,7 +200,7 @@ fn serve(
                 .boxed());
         }
     }
-    Ok(Response::empty(404).boxed())
+    not_found()
 }
 
 fn public_path(path: &str) -> bool {
@@ -209,7 +217,7 @@ fn public_path(path: &str) -> bool {
         )
 }
 
-fn read_config(path: &Path) -> Result<Value> {
+pub(crate) fn read_config(path: &Path) -> Result<Value> {
     if !path.is_file() {
         return Ok(json!({}));
     }
@@ -391,7 +399,7 @@ fn snapshot(blog: &Blog, selected: &Path, origin: &str) -> Result<Value> {
     for ext in ["yml", "yaml", "json"] {
         let file = blog.root.join(format!("_config.{}.{ext}", blog.theme));
         if file.is_file() {
-            merge(&mut theme, read_config(&file)?);
+            merge(&mut config["theme_config"], read_config(&file)?);
             break;
         }
     }
@@ -514,7 +522,7 @@ fn snapshot(blog: &Blog, selected: &Path, origin: &str) -> Result<Value> {
         documents.push(document);
     }
     Ok(
-        json!({ "config": config, "theme": theme, "templates": templates, "scripts": scripts, "data": data, "documents": documents, "selected": selected_source, "previewRoute": blog.files.iter().find(|entry| entry.path == selected).and_then(|entry| entry.preview_route()) }),
+        json!({ "config": config, "theme": theme, "templates": templates, "scripts": scripts, "data": data, "documents": documents, "douban": douban::cache(blog, &config), "selected": selected_source, "previewRoute": blog.files.iter().find(|entry| entry.path == selected).and_then(|entry| entry.preview_route()) }),
     )
 }
 
@@ -558,7 +566,8 @@ impl Engine {
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let engine = Self { context, runtime };
         engine.eval(&format!(
-            "var __preview = ({} )({}); 'ready'",
+            "{}\nvar __preview = ({} )({}); 'ready'",
+            include_str!("douban.js"),
             include_str!("preview.js"),
             serde_json::to_string(input)?
         ))?;

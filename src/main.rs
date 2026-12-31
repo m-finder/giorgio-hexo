@@ -11,6 +11,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod update;
 
 use anyhow::{Context as _, Result, ensure};
 use blog::{Blog, Document, Entry, PostCategory, Section};
@@ -64,6 +65,8 @@ struct Preferences {
     recent: Vec<PathBuf>,
     publication: BTreeMap<PathBuf, Publish>,
     categories: BTreeMap<PathBuf, Section>,
+    last_update_check: Option<String>,
+    available_update: Option<update::Release>,
 }
 
 impl Preferences {
@@ -162,6 +165,7 @@ enum FileDialog {
 
 struct Workspace {
     prefs: Preferences,
+    update: update::State,
     focus: FocusHandle,
     blog: Option<Blog>,
     switching_blog: bool,
@@ -229,6 +233,7 @@ impl Workspace {
         .detach();
         let mut this = Self {
             prefs,
+            update: update::State::Idle,
             focus,
             blog: None,
             switching_blog: false,
@@ -275,7 +280,7 @@ impl Workspace {
     }
 
     fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.busy.is_some() {
+        if self.busy.is_some() || matches!(self.update, update::State::Installing) {
             return false;
         }
         if let Err(err) = self.save(cx) {
@@ -423,6 +428,9 @@ impl Workspace {
         if let Some(entry) = entry {
             self.select(entry, window, cx)?;
         } else {
+            if self.section.is_optional() {
+                self.section = Section::Posts;
+            }
             self.post_category = None;
         }
         cx.notify();
@@ -450,9 +458,7 @@ impl Workspace {
                 .iter()
                 .filter(|f| f.matches(section, category.as_ref(), ""));
             if let Some(file) = files.next() {
-                let single_data = section != Section::Config
-                    && Section::DATA.contains(&section)
-                    && files.next().is_none();
+                let single_data = section.is_optional() && files.next().is_none();
                 if (matches!(section, Section::Posts | Section::Drafts | Section::Pages)
                     || single_data)
                     && self
@@ -1425,7 +1431,11 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Workspace::new(prefs, window, cx))
+                cx.new(|cx| {
+                    let mut workspace = Workspace::new(prefs, window, cx);
+                    workspace.schedule_updates(cx);
+                    workspace
+                })
             })
             .detach_and_log_err(cx);
             cx.activate(true);
